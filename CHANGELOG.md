@@ -2,7 +2,23 @@
 
 本项目遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/) 的格式约定，版本号遵循 [语义化版本](https://semver.org/lang/zh-CN/)。
 
-日期为实际发布日期（UTC / UTC+8）。更早的历史版本记录见 [GitHub Releases](https://github.com/daha1216/ClaudeGuard/releases)。
+日期为实际发布日期（UTC / UTC+8）。定制版发布记录见 [GitHub Releases](https://github.com/aquafeeel/ClaudeGuard-Bettbox/releases)。
+
+## [4.2.0] - 2026-11-26
+
+**ClaudeGuard × Bettbox 链式住宅落地深度联动增强版（首发正式版）**：在不侵入修改 `Bettbox` 源码的前提下，完整打通 5 槽位静态住宅链式落地可视化管理、活跃脚本自动回读、两级容灾自愈（严守静态落地底线）、启动网络环境自检、智能消息推送器与 Fork 独立更新源体系。
+
+### 核心新增与架构加固
+
+- **Bettbox 外部控制连接器与 5 槽位链式落地中心（`cg-platform::bettbox_win` / `cg-daemon::bettbox_store` / `cg-gui`）**：
+  - 自动发现本机 Bettbox 外部控制端口、混合端口与 `find-process-mode`（检测到 `off` 自动纠偏为 `strict`），实时扫描 `/connections` 并毫秒级切断受保护 AI 进程落入公网 `DIRECT` 的连接。
+  - 内置 5 槽位（A~E）SOCKS5 静态住宅落地可视化配置（密码全程经 Windows DPAPI `LocalMachine` 加密存储，绝不进入 IPC 快照或日志），支持首次启动沿 `Bettbox\config.json → currentProfileId → scriptId` 自动回读已有活跃脚本配置（兼容全新安装、已有 5 槽位脚本、自定义脚本三类用户），并支持一键生成 `v2026112601` 黄金覆写脚本（`Antigravity` / `Claude` / `Codex` 进程规则置于 `directRules` 之前最高优先级）。
+- **两级链式容灾自愈与 Antigravity 免强杀保护（`engine_runtime` / `bettbox_win`）**：
+  - 连续探测异常触发熔断时，优先执行**一级自愈**（切换前置机场中转节点、保持静态住宅出口 IP 不变）；前置中转耗尽后执行**二级自愈**（切换至备用静态住宅落地槽位 A→E）；全部静态落地不可用时严守底线绝不降级共享普通机场，且仅在异步切换真实成功后才计入尝试黑名单。
+  - 默认开启 `Antigravity` 熔断免强杀（仅通过系统防火墙毫秒级断网封锁，保全当前 IDE 编码会话；托盘 HUD「一键全清」同步遵循该保护开关）。
+- **智能消息推送器 + 启动自动网络环境自检 + 独立更新源（`cg-gui::app` / `environment` / `updates`）**：
+  - 顶部陶瓷栏新增 **「消息推送」** 呼吸胶囊与智能推送抽屉弹窗，结合底部导航/子标签徽章与目标按钮呼吸高亮横幅，自动感知覆写脚本规则升级/槽位变更待同步、`find-process-mode: off`、反重力注入待修复、护盾待同步等关键事项，支持弹窗内一键执行或一键跳转定位，处理完毕自动消隐。
+  - 守护与 GUI 每次启动自动执行全链路网络环境自检；默认绑定独立仓库 `aquafeeel/ClaudeGuard-Bettbox`（同时支持在「更新」页自定义任意 Fork 仓库或解绑）。
 
 ## [4.1.3] - 2026-11-25
 

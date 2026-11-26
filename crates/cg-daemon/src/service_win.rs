@@ -179,20 +179,21 @@ impl DaemonRuntime {
         crate::journal::ensure_secure_data_dir(&config.data_dir)?;
         let data_dir = config.data_dir.clone();
         let bg_driver = driver.clone();
-        let (coordinator, (heal_report, process_scanner)) = start_coordinator_with(|event_tx| {
-            let boot = RealEngineActor::bootstrap(
-                data_dir,
-                driver,
-                probe_runner,
-                recovery_executor,
-                event_tx,
-            );
-            (
-                boot.initial_snapshot,
-                Box::new(boot.actor),
-                (boot.heal_report, boot.process_scanner),
-            )
-        });
+        let (coordinator, (heal_report, process_scanner, bettbox)) =
+            start_coordinator_with(|event_tx| {
+                let boot = RealEngineActor::bootstrap(
+                    data_dir,
+                    driver,
+                    probe_runner,
+                    recovery_executor,
+                    event_tx,
+                );
+                (
+                    boot.initial_snapshot,
+                    Box::new(boot.actor),
+                    (boot.heal_report, boot.process_scanner, boot.bettbox),
+                )
+            });
 
         let pipe_server = match PipeServer::start(&config.pipe_name, coordinator.clone()) {
             Ok(srv) => srv,
@@ -206,12 +207,15 @@ impl DaemonRuntime {
         };
 
         let monitor = if config.enable_background_loop {
-            Some(BackgroundMonitorHandle::start(
+            Some(BackgroundMonitorHandle::start_with_bettbox(
                 coordinator.clone(),
                 bg_driver,
                 process_scanner,
+                bettbox,
                 config.data_dir.clone(),
                 true,
+                crate::engine_runtime::DEFAULT_TELEMETRY_INTERVAL_PUBLIC,
+                crate::engine_runtime::AUTO_UPDATE_CHECK_INTERVAL_PUBLIC,
             ))
         } else {
             None

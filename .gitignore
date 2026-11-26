@@ -19,3 +19,8 @@ Thumbs.db
 *.tmp
 .vscode/
 .idea/
+/live-test-data/
+/live-verify-tmp/
+/start-bettbox-live.bat
+/start-bettbox-live.ps1
+/stop-bettbox-live.bat

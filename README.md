@@ -2,10 +2,10 @@
   <img src="assets/icon.png" alt="ClaudeGuard Logo" width="128" height="128" />
 </p>
 
-<h1 align="center">ClaudeGuard v4</h1>
+<h1 align="center">ClaudeGuard-Bettbox v4</h1>
 
 <p align="center">
-  <strong>Zero-bypass Windows Service egress gate &amp; native GPUI desktop guardian for AI desktop apps and CLIs</strong>
+  <strong>Windows Service AI egress guardian &amp; native GPUI console — Enhanced with Bettbox 5-slot chained residential proxy management &amp; two-stage auto-failover</strong>
 </p>
 
 <p align="center">
@@ -13,14 +13,14 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/daha1216/ClaudeGuard/releases"><img src="https://img.shields.io/github/v/release/daha1216/ClaudeGuard" alt="GitHub Release" /></a>
+  <a href="https://github.com/aquafeeel/ClaudeGuard-Bettbox/releases"><img src="https://img.shields.io/github/v/release/aquafeeel/ClaudeGuard-Bettbox" alt="GitHub Release" /></a>
   <img src="https://img.shields.io/badge/Platform-Windows%2010%20%7C%2011%20(x64)-blue" alt="Windows 10/11" />
   <img src="https://img.shields.io/badge/Language-Rust-orange" alt="Rust" />
   <img src="https://img.shields.io/badge/GUI-Native%20GPUI-111317" alt="Native GPUI" />
   <img src="https://img.shields.io/badge/License-MIT%20%2F%20Apache--2.0-green" alt="License" />
 </p>
 
-> **Architecture note**: Starting from **v4.0.0**, ClaudeGuard has been rebuilt from a Tauri 2 single binary into a **Windows Service daemon + native GPUI client** (`claudeguard-daemon.exe` + `claudeguard-gui.exe` + `claudeguard-cli.exe`) — **zero WebView2 dependency, zero daily UAC prompts**, and crash-safe WAL rollback. The legacy v3 codebase (including the community macOS preview) remains preserved on the [`v3`](https://github.com/daha1216/ClaudeGuard/tree/v3) branch and tag [`v3.12.5`](https://github.com/daha1216/ClaudeGuard/releases/tag/v3.12.5).
+> **Fork Edition Note**: Forked from [`daha1216/ClaudeGuard`](https://github.com/daha1216/ClaudeGuard) and enhanced for seamless zero-intrusion integration with [`appshubcc/Bettbox`](https://github.com/appshubcc/Bettbox): featuring 5-slot static residential landing proxy GUI management (auto-import + DPAPI encryption + highest-priority anti-direct override JS export), two-stage chained failover strictly preserving static residential IPs, Antigravity IDE session preservation on trip, startup network self-check, and a built-in Smart Action Pusher. Self-updates track `aquafeeel/ClaudeGuard-Bettbox` Releases by default.
 
 ---
 

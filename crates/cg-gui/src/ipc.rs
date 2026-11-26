@@ -474,15 +474,28 @@ impl DaemonClient {
                 }
             }
             PipeRequest::SwitchProxyNode { group, node, .. } => {
-                snap.mihomo.active_group = group.clone();
-                snap.mihomo.active_node = node.clone();
-                snap.mihomo.active_delay_ms = snap
-                    .mihomo
-                    .candidates
-                    .iter()
-                    .find(|c| c.name == node)
-                    .and_then(|c| c.delay_ms);
-                snap.mihomo.note = format!("Mihomo · 组 [{group}] 已切换至节点：{node}");
+                if let Some(ref mut chain) = snap.mihomo.active_chain
+                    && chain.relay_selector_group == group
+                {
+                    chain.relay_node = node.clone();
+                    chain.relay_delay_ms = chain
+                        .relay_candidates
+                        .iter()
+                        .find(|c| c.name == node)
+                        .and_then(|c| c.delay_ms);
+                    snap.mihomo.note =
+                        format!("Mihomo · 前置中转 [{group}] 已切换至：{node}（静态落地不变）");
+                } else {
+                    snap.mihomo.active_group = group.clone();
+                    snap.mihomo.active_node = node.clone();
+                    snap.mihomo.active_delay_ms = snap
+                        .mihomo
+                        .candidates
+                        .iter()
+                        .find(|c| c.name == node)
+                        .and_then(|c| c.delay_ms);
+                    snap.mihomo.note = format!("Mihomo · 组 [{group}] 已切换至节点：{node}");
+                }
                 PipeResponse::Ack {
                     receipt: None,
                     snapshot: Some(Box::new(snap.clone())),
@@ -557,6 +570,125 @@ impl DaemonClient {
                     snapshot: Some(Box::new(snap.clone())),
                 }
             }
+            PipeRequest::SaveBettboxConnector {
+                controller_url,
+                secret,
+                clear_secret,
+            } => {
+                if let Some(url) = controller_url {
+                    let trimmed = url.trim();
+                    if !trimmed.is_empty() {
+                        snap.mihomo.controller_url = if trimmed.starts_with("http://") {
+                            trimmed.to_string()
+                        } else if trimmed.chars().all(|c| c.is_ascii_digit()) {
+                            format!("http://127.0.0.1:{trimmed}")
+                        } else {
+                            format!("http://{trimmed}")
+                        };
+                        snap.mihomo.source_kind = "手动配置".into();
+                    }
+                }
+                if clear_secret {
+                    snap.mihomo.has_custom_secret = false;
+                } else if secret.as_deref().is_some_and(|s| !s.trim().is_empty()) {
+                    snap.mihomo.has_custom_secret = true;
+                }
+                snap.mihomo.available = true;
+                PipeResponse::Ack {
+                    receipt: None,
+                    snapshot: Some(Box::new(snap.clone())),
+                }
+            }
+            PipeRequest::SaveBettboxLandingSlot { slot } => {
+                let code = slot.slot.trim().to_ascii_uppercase();
+                if slot.enabled
+                    && (slot.server.trim().is_empty()
+                        || slot.server.trim() == "127.0.0.1"
+                        || slot.port == 0)
+                {
+                    return PipeResponse::Error {
+                        code: ErrorCode::ValidationFailed,
+                        message: format!("启用槽位 {code} 时请填写真实的落地服务器地址与端口"),
+                        receipt: None,
+                    };
+                }
+                if let Some(existing) = snap
+                    .mihomo
+                    .landing_slots
+                    .iter_mut()
+                    .find(|s| s.slot.eq_ignore_ascii_case(&code))
+                {
+                    existing.name = if slot.name.trim().is_empty() {
+                        format!("落地{code}")
+                    } else {
+                        slot.name.trim().to_string()
+                    };
+                    existing.enabled = slot.enabled;
+                    existing.server = slot.server.trim().to_string();
+                    existing.port = if slot.port == 0 { 443 } else { slot.port };
+                    existing.username = slot.username.trim().to_string();
+                    if slot.clear_password {
+                        existing.has_password = false;
+                    } else if slot
+                        .password
+                        .as_deref()
+                        .is_some_and(|p| !p.trim().is_empty())
+                    {
+                        existing.has_password = true;
+                    }
+                    existing.udp = slot.udp;
+                }
+                PipeResponse::Ack {
+                    receipt: None,
+                    snapshot: Some(Box::new(snap.clone())),
+                }
+            }
+            PipeRequest::ImportBettboxLandingSlots => {
+                let receipt = OperationReceipt {
+                    id: format!("bb-import-{now}"),
+                    status: OperationStatus::Verified,
+                    items: vec![OperationItemReceipt {
+                        name: "bettbox_connector".into(),
+                        status: OperationStatus::Verified,
+                        detail: "已从 Bettbox 活跃脚本「多IP融合」读取并导入 2 个链式落地槽位（密码已 DPAPI 加密）".into(),
+                    }],
+                    error: None,
+                    verified_scope: "bettbox.connector".into(),
+                    remaining: Vec::new(),
+                };
+                snap.last_receipt = Some(receipt.clone());
+                PipeResponse::Ack {
+                    receipt: Some(receipt),
+                    snapshot: Some(Box::new(snap.clone())),
+                }
+            }
+            PipeRequest::FixBettboxProcessMode => {
+                snap.mihomo.find_process_mode = "strict".into();
+                PipeResponse::Ack {
+                    receipt: None,
+                    snapshot: Some(Box::new(snap.clone())),
+                }
+            }
+            PipeRequest::ExportBettboxOverrideScript => {
+                let demo_path = "C:\\ProgramData\\ClaudeGuard\\claudeguard-bettbox-override.js";
+                let receipt = OperationReceipt {
+                    id: format!("bb-override-{now}"),
+                    status: OperationStatus::Verified,
+                    items: vec![OperationItemReceipt {
+                        name: "override_js_0".into(),
+                        status: OperationStatus::Verified,
+                        detail: format!("已写入覆写脚本：{demo_path}"),
+                    }],
+                    error: None,
+                    verified_scope: demo_path.into(),
+                    remaining: Vec::new(),
+                };
+                snap.last_receipt = Some(receipt.clone());
+                PipeResponse::Ack {
+                    receipt: Some(receipt),
+                    snapshot: Some(Box::new(snap.clone())),
+                }
+            }
         }
     }
 }
@@ -600,6 +732,7 @@ fn request_timeout_ms(req: &PipeRequest) -> u64 {
         | PipeRequest::ProbeOnboarding
         | PipeRequest::SyncLeakShield
         | PipeRequest::TestFeishu { .. }
+        | PipeRequest::ImportBettboxLandingSlots
         | PipeRequest::CheckLaunchGate { .. } => 30_000,
         _ => 8_000,
     }

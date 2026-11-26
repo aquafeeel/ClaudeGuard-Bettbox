@@ -21,9 +21,9 @@ use cg_core::timeline::BUCKETS_48;
 use cg_core::TimelineAggregator;
 use cg_platform::access_win::{self, AccessPath};
 use cg_platform::antigravity_proxy_win;
+use cg_platform::bettbox_win;
 use cg_platform::firewall_com;
 use cg_platform::leak_shield_win;
-use cg_platform::mihomo_win;
 use cg_platform::netwatch_win;
 use cg_platform::probe_http::{self, NetworkPolicy, ProbeRoute};
 use cg_platform::process_win::{
@@ -31,10 +31,11 @@ use cg_platform::process_win::{
 };
 use cg_platform::{update_check, PlatformDriver, PlatformError};
 
+use crate::bettbox_store::BettboxStore;
 use crate::config_store::{ConfigStore, LoadedConfig};
 use crate::coordinator::{
-    ActorControl, CoordinatorActor, CoordinatorContext, CoordinatorEvent, CoordinatorHandle,
-    TelemetryBundle,
+    ActorControl, BettboxPatrolReport, CoordinatorActor, CoordinatorContext, CoordinatorEvent,
+    CoordinatorHandle, TelemetryBundle,
 };
 use crate::diagnostics;
 use crate::disarm;
@@ -55,6 +56,9 @@ use crate::protocol::{
 pub const TIMELINE_FILE: &str = "timeline.json";
 const DEFAULT_TELEMETRY_INTERVAL: Duration = Duration::from_secs(10);
 const AUTO_UPDATE_CHECK_INTERVAL: Duration = Duration::from_secs(6 * 3600);
+pub const DEFAULT_TELEMETRY_INTERVAL_PUBLIC: Duration = DEFAULT_TELEMETRY_INTERVAL;
+pub const AUTO_UPDATE_CHECK_INTERVAL_PUBLIC: Duration = AUTO_UPDATE_CHECK_INTERVAL;
+const LOCAL_CLIENT_VERSION_CACHE_TTL: Duration = Duration::from_secs(120);
 const AUTO_UPDATE_RETRY_INTERVAL: Duration = Duration::from_secs(20 * 60);
 const WAKE_GRACE_DURATION: Duration = Duration::from_secs(20);
 
@@ -170,6 +174,19 @@ fn local_client_versions() -> update_check::LocalClientVersions {
     }
 }
 
+fn sync_claudeguard_update_repo(slot: &mut ComponentUpdateStatus, raw_repo: &str) {
+    let target = cg_protocol::normalize_github_repo_slug(raw_repo)
+        .unwrap_or_else(|| cg_protocol::CUSTOM_UNBOUND_REPO_LABEL.to_string());
+    if slot.repo != target {
+        slot.repo = target;
+        slot.phase = UpdateCheckPhase::Idle;
+        slot.latest_version = None;
+        slot.release_url = None;
+        slot.asset_url = None;
+        slot.note.clear();
+    }
+}
+
 fn hydrate_local_updates(
     updates: &mut UpdateSummary,
     cg_version: &str,
@@ -202,7 +219,9 @@ fn merge_telemetry_updates(dst: &mut UpdateSummary, incoming: UpdateSummary) {
     dst.claude_msix_version = incoming.claude_msix_version;
     dst.codex_msix_version = incoming.codex_msix_version;
 
-    merge_slot(&mut dst.claudeguard, incoming.claudeguard);
+    if dst.claudeguard.repo == incoming.claudeguard.repo {
+        merge_slot(&mut dst.claudeguard, incoming.claudeguard);
+    }
     merge_slot(&mut dst.antigravity_proxy, incoming.antigravity_proxy);
     merge_slot(&mut dst.claude_desktop, incoming.claude_desktop);
     merge_slot(&mut dst.claude_code, incoming.claude_code);
@@ -519,6 +538,43 @@ impl ProbeRunner for PlatformProbeRunner {
     }
 }
 
+fn hydrate_mihomo_script_sync(mihomo: &mut MihomoStatus, bettbox: &BettboxStore, enabled: bool) {
+    if !enabled {
+        mihomo.script_sync_needed = false;
+        mihomo.script_sync_reason.clear();
+        return;
+    }
+    let slots = bettbox.public_landing_slots();
+    let has_active_slots = slots.iter().any(|s| s.is_active_configured());
+    let (dirty, last_ver) = bettbox.script_sync_meta();
+    let reason_opt = if cfg!(test) {
+        bettbox_win::inspect_bettbox_script_sync_needed_in_dirs(
+            bettbox.data_dir(),
+            &[],
+            has_active_slots,
+            dirty,
+            &last_ver,
+        )
+    } else {
+        bettbox_win::inspect_bettbox_script_sync_needed(
+            bettbox.data_dir(),
+            has_active_slots,
+            dirty,
+            &last_ver,
+        )
+    };
+    match reason_opt {
+        Some(reason) => {
+            mihomo.script_sync_needed = true;
+            mihomo.script_sync_reason = reason;
+        }
+        None => {
+            mihomo.script_sync_needed = false;
+            mihomo.script_sync_reason.clear();
+        }
+    }
+}
+
 struct ProbeJob {
     cfg: Config,
     cfg_rev: u64,
@@ -535,6 +591,7 @@ pub struct BootstrappedActor {
     pub initial_snapshot: GuardSnapshot,
     pub heal_report: HealReport,
     pub process_scanner: Arc<ProcessScanner>,
+    pub bettbox: Arc<BettboxStore>,
 }
 
 /// Injection point for synchronizing OS 4-vector leak shield rules (`leak_shield_win::sync_leak_shield` in production).
@@ -576,12 +633,23 @@ pub struct RealEngineActor {
     update_check_in_flight: Arc<AtomicBool>,
     feishu_test_in_flight: Arc<AtomicBool>,
     mihomo_switch_in_flight: Arc<AtomicBool>,
+    bettbox_op_in_flight: Arc<AtomicBool>,
+    auto_failover_in_flight: Arc<AtomicBool>,
     ag_repair_in_flight: Arc<AtomicBool>,
     recent_toasts: VecDeque<ToastNotificationEvent>,
     toast_seq: u64,
     leak_shield: LeakShieldStatus,
     leak_shield_syncer: LeakShieldSyncFn,
+    bettbox: Arc<BettboxStore>,
     mihomo: MihomoStatus,
+    direct_leaks_closed_total: u64,
+    auto_failovers_total: u64,
+    relay_failovers_total: u64,
+    landing_failovers_total: u64,
+    failover_tried_relays: Vec<String>,
+    failover_tried_landings: Vec<String>,
+    bottom_line_notified: bool,
+    last_bettbox_save_at: Option<Instant>,
 }
 
 impl RealEngineActor {
@@ -746,6 +814,35 @@ impl RealEngineActor {
             .ok();
 
         let feishu = Arc::new(FeishuNotifier::load(&data_dir));
+        let bettbox = Arc::new(BettboxStore::load(&data_dir));
+        let mut startup_import_log: Option<String> = None;
+        let mut init_mihomo = MihomoStatus {
+            landing_slots: bettbox.public_landing_slots(),
+            ..MihomoStatus::default()
+        };
+        if caps.process_guard && engine.config.bettbox_enabled {
+            // 首次启动且用户尚未在 ClaudeGuard 保存过槽位时，自动从 Bettbox 活跃覆写脚本回读并 DPAPI 加密
+            if !bettbox.is_landing_slots_managed() {
+                if let Some(imported) = bettbox_win::discover_landing_slots_from_bettbox() {
+                    if let Ok(Some(cnt)) =
+                        bettbox.replace_imported_landing_slots(&imported.slots, true)
+                    {
+                        if cnt > 0 {
+                            startup_import_log = Some(format!(
+                                "启动自动同步：已从 {} 回读 {} 个链式落地槽位并完成 DPAPI 本机加密",
+                                imported.source_label, cnt
+                            ));
+                        }
+                    }
+                }
+            }
+            let ov = bettbox.get_override();
+            let slots = bettbox.public_landing_slots();
+            let pref_opt = (!engine.config.bettbox_preferred_group.trim().is_empty())
+                .then_some(engine.config.bettbox_preferred_group.as_str());
+            init_mihomo = bettbox_win::inspect_connector_with_slots(Some(&ov), pref_opt, &slots);
+            hydrate_mihomo_script_sync(&mut init_mihomo, &bettbox, true);
+        }
         if let Some(env_backup) = diagnostics::load_env_backup(&data_dir) {
             engine.env_applied = Some(env_backup.applied);
         }
@@ -786,13 +883,63 @@ impl RealEngineActor {
             update_check_in_flight: Arc::new(AtomicBool::new(false)),
             feishu_test_in_flight: Arc::new(AtomicBool::new(false)),
             mihomo_switch_in_flight: Arc::new(AtomicBool::new(false)),
+            bettbox_op_in_flight: Arc::new(AtomicBool::new(false)),
+            auto_failover_in_flight: Arc::new(AtomicBool::new(false)),
             ag_repair_in_flight: Arc::new(AtomicBool::new(false)),
             recent_toasts: VecDeque::new(),
             toast_seq: 0,
             leak_shield: init_shield,
             leak_shield_syncer,
-            mihomo: MihomoStatus::default(),
+            bettbox: bettbox.clone(),
+            mihomo: init_mihomo,
+            direct_leaks_closed_total: 0,
+            auto_failovers_total: 0,
+            relay_failovers_total: 0,
+            landing_failovers_total: 0,
+            failover_tried_relays: Vec::new(),
+            failover_tried_landings: Vec::new(),
+            bottom_line_notified: false,
+            last_bettbox_save_at: None,
         };
+        if let Some(msg) = startup_import_log {
+            actor.engine.push_log(now, LogLevel::Audit, "bettbox", &msg);
+        }
+        if caps.process_guard && actor.engine.config.bettbox_enabled {
+            let active_slots = actor
+                .bettbox
+                .public_landing_slots()
+                .iter()
+                .filter(|s| s.is_active_configured())
+                .count();
+            let self_check_msg = if actor.mihomo.available {
+                let proc_mode = if actor.mihomo.find_process_mode.is_empty() {
+                    "未知"
+                } else {
+                    actor.mihomo.find_process_mode.as_str()
+                };
+                format!(
+                    "启动网络环境自检：已接管 {}（混合端口 {} · 进程查找 {} · 链式落地 {}/5 · 组 [{}] {}）",
+                    actor.mihomo.core_name,
+                    actor
+                        .mihomo
+                        .mixed_port
+                        .unwrap_or(actor.engine.config.proxy_port),
+                    proc_mode,
+                    active_slots,
+                    actor.mihomo.active_group,
+                    actor.mihomo.active_node
+                )
+            } else {
+                format!(
+                    "启动网络环境自检：尚未检测到 Bettbox 外部控制器（{}），守护将按 {}s 心跳持续探活",
+                    actor.mihomo.note,
+                    actor.engine.config.clamped_interval_secs()
+                )
+            };
+            actor
+                .engine
+                .push_log(now, LogLevel::Audit, "startup", &self_check_msg);
+        }
 
         actor.step_and_run(
             EngineEvent::AntigravityProxyUpdated {
@@ -801,6 +948,10 @@ impl RealEngineActor {
             now,
         );
         let init_local = local_client_versions();
+        sync_claudeguard_update_repo(
+            &mut actor.engine.updates.claudeguard,
+            &actor.engine.config.self_update_repo,
+        );
         hydrate_local_updates(
             &mut actor.engine.updates,
             &actor.engine.version,
@@ -843,6 +994,7 @@ impl RealEngineActor {
             initial_snapshot,
             heal_report,
             process_scanner,
+            bettbox,
         }
     }
 
@@ -1137,7 +1289,26 @@ impl RealEngineActor {
         snap.recent_toasts = self.recent_toasts.iter().cloned().collect();
         snap.feishu = self.feishu.status();
         snap.leak_shield = self.leak_shield.clone();
-        snap.mihomo = self.mihomo.clone();
+        let mut mihomo = self.mihomo.clone();
+        mihomo.has_custom_secret = self.bettbox.has_custom_secret();
+        mihomo.direct_leaks_closed = self.direct_leaks_closed_total;
+        mihomo.auto_failovers = self.auto_failovers_total;
+        mihomo.relay_failovers = self.relay_failovers_total;
+        mihomo.landing_failovers = self.landing_failovers_total;
+        mihomo.landing_slots = self.bettbox.public_landing_slots();
+        if self.engine.config.bettbox_enabled {
+            let (dirty, _) = self.bettbox.script_sync_meta();
+            if dirty && !mihomo.script_sync_needed {
+                mihomo.script_sync_needed = true;
+                mihomo.script_sync_reason =
+                    "链式落地槽位配置已变更但尚未同步到覆写脚本，请点击「生成并同步 Bettbox 脚本」使最新节点生效"
+                        .into();
+            }
+        } else {
+            mihomo.script_sync_needed = false;
+            mihomo.script_sync_reason.clear();
+        }
+        snap.mihomo = mihomo;
         snap
     }
 
@@ -1223,7 +1394,11 @@ impl RealEngineActor {
                     include_claude_cli,
                     reason: _,
                 } => {
+                    let keep_ag = self.engine.config.keep_antigravity_alive_on_trip;
                     for agent in &agents {
+                        if keep_ag && agent.as_str() == "antigravity" {
+                            continue;
+                        }
                         let _ = self.driver.kill_gui_agent(agent);
                     }
                     if include_claude_cli {
@@ -1547,12 +1722,19 @@ impl RealEngineActor {
         let mut planned_steps: Vec<PlannedStep> = Vec::new();
         let mut step_id = 1u32;
 
-        if kill_on_fail && !agents.is_empty() {
+        let keep_ag = self.engine.config.keep_antigravity_alive_on_trip;
+        let kill_gui_targets: Vec<String> = agents
+            .iter()
+            .filter(|a| !(keep_ag && a.as_str() == "antigravity"))
+            .cloned()
+            .collect();
+
+        if kill_on_fail && !kill_gui_targets.is_empty() {
             planned_steps.push(PlannedStep {
                 step_id,
                 description: "terminate guarded GUI processes".into(),
                 action: WalAction::KillProcesses {
-                    agent_ids: agents.to_vec(),
+                    agent_ids: kill_gui_targets.clone(),
                 },
             });
             step_id += 1;
@@ -1633,9 +1815,22 @@ impl RealEngineActor {
         let mut killed = 0u32;
         let mut cli_killed = 0u32;
         if kill_on_fail {
-            let (gui_n, _, _) =
-                kill_gui_list_with_receipt(&*self.driver, agents, "kill", &mut receipt);
-            killed = gui_n;
+            if !kill_gui_targets.is_empty() {
+                let (gui_n, _, _) = kill_gui_list_with_receipt(
+                    &*self.driver,
+                    &kill_gui_targets,
+                    "kill",
+                    &mut receipt,
+                );
+                killed = gui_n;
+            }
+            if keep_ag && agents.iter().any(|a| a == "antigravity") {
+                receipt.push_item(
+                    "keep_alive:antigravity",
+                    OperationStatus::Verified,
+                    "反重力免强杀保护已生效（仅应用防火墙断网冻结，保留会话现场）",
+                );
+            }
             if kill_cli_on_fail {
                 let cli_targets = paired_clis_for_agents(agents);
                 let (cli_n, _, _) =
@@ -2254,6 +2449,10 @@ impl RealEngineActor {
                     self.engine.config.guarded_agents.clone(),
                 );
                 self.step_and_run(EngineEvent::SaveConfig { next: config }, now);
+                sync_claudeguard_update_repo(
+                    &mut self.engine.updates.claudeguard,
+                    &self.engine.config.self_update_repo,
+                );
                 let next_shield = (
                     self.engine.config.leak_shield_quic,
                     self.engine.config.leak_shield_dns_doh,
@@ -2607,6 +2806,10 @@ impl RealEngineActor {
                 let cfg_rev = self.engine.cfg_rev;
                 let cg_version = self.engine.version.clone();
                 let ag_proxy = self.engine.antigravity_proxy.clone();
+                sync_claudeguard_update_repo(
+                    &mut self.engine.updates.claudeguard,
+                    &self.engine.config.self_update_repo,
+                );
                 let prev_updates = self.engine.updates.clone();
                 let event_tx = self.event_tx.clone();
                 let reply_cell = Arc::new(Mutex::new(Some(reply)));
@@ -2682,11 +2885,17 @@ impl RealEngineActor {
                     });
                     return;
                 }
+                let mut kept_ag_alive = false;
                 let (gui_targets, cli_targets): (Vec<String>, Vec<&'static str>) =
                     match agent_id.as_deref().map(str::trim) {
                         None => {
+                            let keep_ag = self.engine.config.keep_antigravity_alive_on_trip;
                             let mut guis = Vec::new();
                             for g in &self.engine.config.guarded_agents {
+                                if keep_ag && g == "antigravity" {
+                                    kept_ag_alive = true;
+                                    continue;
+                                }
                                 if !guis.contains(g) {
                                     guis.push(g.clone());
                                 }
@@ -2732,6 +2941,13 @@ impl RealEngineActor {
 
                 let mut receipt =
                     OperationReceipt::new(format!("force-kill-{now}"), OperationStatus::Unknown);
+                if kept_ag_alive {
+                    receipt.push_item(
+                        "keep_antigravity_alive",
+                        OperationStatus::Verified,
+                        "已按免强杀保护策略保留 Antigravity 会话（如需强关请单独指定）",
+                    );
+                }
                 let (gui_killed, gui_failed, gui_supported) = kill_gui_list_with_receipt(
                     &*self.driver,
                     &gui_targets,
@@ -2920,6 +3136,9 @@ impl RealEngineActor {
                 };
                 let cfg_rev = self.engine.cfg_rev;
                 let runtime_epoch = self.engine.runtime_epoch;
+                let ov = self.bettbox.get_override();
+                let slots = self.bettbox.public_landing_slots();
+                let pref_grp = self.engine.config.bettbox_preferred_group.clone();
                 let event_tx = self.event_tx.clone();
                 let reply_cell = Arc::new(Mutex::new(Some(reply)));
                 let worker_reply = reply_cell.clone();
@@ -2927,9 +3146,15 @@ impl RealEngineActor {
                     .name("cg-mihomo-switch".to_string())
                     .spawn(move || {
                         let _guard = in_flight;
-                        let result =
-                            mihomo_win::switch_mihomo_node(&group, &node, close_connections);
-                        let mihomo = mihomo_win::inspect_mihomo();
+                        let result = bettbox_win::switch_connector_node(
+                            Some(&ov),
+                            &group,
+                            &node,
+                            close_connections,
+                        );
+                        let pref_opt = (!pref_grp.trim().is_empty()).then_some(pref_grp.as_str());
+                        let mihomo =
+                            bettbox_win::inspect_connector_with_slots(Some(&ov), pref_opt, &slots);
                         if let Some(tx) = worker_reply.lock().ok().and_then(|mut g| g.take()) {
                             let _ = event_tx.send(CoordinatorEvent::MihomoSwitchFinished {
                                 cfg_rev,
@@ -3167,6 +3392,340 @@ impl RealEngineActor {
                     }
                 }
             }
+            PipeRequest::SaveBettboxConnector {
+                controller_url,
+                secret,
+                clear_secret,
+            } => {
+                let summary = match self.bettbox.save(controller_url, secret, clear_secret) {
+                    Ok(msg) => msg,
+                    Err(err) => {
+                        let _ = reply.send(PipeResponse::Error {
+                            code: ErrorCode::ValidationFailed,
+                            message: err,
+                            receipt: None,
+                        });
+                        return;
+                    }
+                };
+                let Some(in_flight) = InFlightGuard::try_acquire(&self.bettbox_op_in_flight) else {
+                    let mut receipt = OperationReceipt::new(
+                        format!("bettbox-save-{now}"),
+                        OperationStatus::Verified,
+                    );
+                    receipt.verified_scope = "bettbox.connector".into();
+                    receipt.push_item(
+                        "bettbox_connector",
+                        OperationStatus::Verified,
+                        summary.clone(),
+                    );
+                    self.engine
+                        .push_log(now, LogLevel::Audit, "bettbox", &summary);
+                    self.engine.last_receipt = Some(receipt.clone());
+                    let next_snap = self.publish_snapshot(snapshot_store, now);
+                    let _ = reply.send(PipeResponse::Ack {
+                        receipt: Some(receipt),
+                        snapshot: Some(Box::new(next_snap)),
+                    });
+                    return;
+                };
+                let ov = self.bettbox.get_override();
+                let slots = self.bettbox.public_landing_slots();
+                let pref_grp = self.engine.config.bettbox_preferred_group.clone();
+                let enabled = self.engine.config.bettbox_enabled;
+                let event_tx = self.event_tx.clone();
+                let reply_cell = Arc::new(Mutex::new(Some(reply)));
+                let worker_reply = reply_cell.clone();
+                let bettbox_for_sync = self.bettbox.clone();
+                if std::thread::Builder::new()
+                    .name("cg-bettbox-save".to_string())
+                    .spawn(move || {
+                        let _guard = in_flight;
+                        let mut mihomo = if enabled {
+                            let pref_opt =
+                                (!pref_grp.trim().is_empty()).then_some(pref_grp.as_str());
+                            bettbox_win::inspect_connector_with_slots(Some(&ov), pref_opt, &slots)
+                        } else {
+                            MihomoStatus {
+                                available: false,
+                                note: "Bettbox 连接器联动已在设置中关闭".into(),
+                                ..MihomoStatus::default()
+                            }
+                        };
+                        hydrate_mihomo_script_sync(&mut mihomo, &bettbox_for_sync, enabled);
+                        if let Some(tx) = worker_reply.lock().ok().and_then(|mut g| g.take()) {
+                            let _ = event_tx.send(CoordinatorEvent::BettboxConnectorSaved {
+                                summary,
+                                mihomo,
+                                now_secs: now_unix_secs(),
+                                reply: tx,
+                            });
+                        }
+                    })
+                    .is_err()
+                {
+                    if let Some(tx) = reply_cell.lock().ok().and_then(|mut g| g.take()) {
+                        let next_snap = self.publish_snapshot(snapshot_store, now);
+                        let _ = tx.send(PipeResponse::Ack {
+                            receipt: None,
+                            snapshot: Some(Box::new(next_snap)),
+                        });
+                    }
+                }
+            }
+            PipeRequest::SaveBettboxLandingSlot { slot } => {
+                let summary = match self.bettbox.save_landing_slot(slot) {
+                    Ok(msg) => msg,
+                    Err(err) => {
+                        let _ = reply.send(PipeResponse::Error {
+                            code: ErrorCode::ValidationFailed,
+                            message: err,
+                            receipt: None,
+                        });
+                        return;
+                    }
+                };
+                self.failover_tried_relays.clear();
+                self.failover_tried_landings.clear();
+                self.bottom_line_notified = false;
+                let Some(in_flight) = InFlightGuard::try_acquire(&self.bettbox_op_in_flight) else {
+                    let mut receipt = OperationReceipt::new(
+                        format!("bettbox-slot-{now}"),
+                        OperationStatus::Verified,
+                    );
+                    receipt.verified_scope = "bettbox.landing_slot".into();
+                    receipt.push_item("landing_slot", OperationStatus::Verified, summary.clone());
+                    self.engine
+                        .push_log(now, LogLevel::Audit, "bettbox", &summary);
+                    self.engine.last_receipt = Some(receipt.clone());
+                    let next_snap = self.publish_snapshot(snapshot_store, now);
+                    let _ = reply.send(PipeResponse::Ack {
+                        receipt: Some(receipt),
+                        snapshot: Some(Box::new(next_snap)),
+                    });
+                    return;
+                };
+                let ov = self.bettbox.get_override();
+                let slots = self.bettbox.public_landing_slots();
+                let pref_grp = self.engine.config.bettbox_preferred_group.clone();
+                let enabled = self.engine.config.bettbox_enabled;
+                let event_tx = self.event_tx.clone();
+                let reply_cell = Arc::new(Mutex::new(Some(reply)));
+                let worker_reply = reply_cell.clone();
+                let bettbox_for_sync = self.bettbox.clone();
+                if std::thread::Builder::new()
+                    .name("cg-bettbox-slot".to_string())
+                    .spawn(move || {
+                        let _guard = in_flight;
+                        let mut mihomo = if enabled {
+                            let pref_opt =
+                                (!pref_grp.trim().is_empty()).then_some(pref_grp.as_str());
+                            bettbox_win::inspect_connector_with_slots(Some(&ov), pref_opt, &slots)
+                        } else {
+                            MihomoStatus {
+                                available: false,
+                                note: "Bettbox 连接器联动已在设置中关闭".into(),
+                                ..MihomoStatus::default()
+                            }
+                        };
+                        hydrate_mihomo_script_sync(&mut mihomo, &bettbox_for_sync, enabled);
+                        if let Some(tx) = worker_reply.lock().ok().and_then(|mut g| g.take()) {
+                            let _ = event_tx.send(CoordinatorEvent::BettboxConnectorSaved {
+                                summary,
+                                mihomo,
+                                now_secs: now_unix_secs(),
+                                reply: tx,
+                            });
+                        }
+                    })
+                    .is_err()
+                {
+                    if let Some(tx) = reply_cell.lock().ok().and_then(|mut g| g.take()) {
+                        let next_snap = self.publish_snapshot(snapshot_store, now);
+                        let _ = tx.send(PipeResponse::Ack {
+                            receipt: None,
+                            snapshot: Some(Box::new(next_snap)),
+                        });
+                    }
+                }
+            }
+            PipeRequest::ImportBettboxLandingSlots => {
+                let Some(in_flight) = InFlightGuard::try_acquire(&self.bettbox_op_in_flight) else {
+                    let _ = reply.send(PipeResponse::Error {
+                        code: ErrorCode::Busy,
+                        message: "Bettbox 连接器操作正在执行，请稍候".into(),
+                        receipt: None,
+                    });
+                    return;
+                };
+                let bettbox = self.bettbox.clone();
+                let pref_grp = self.engine.config.bettbox_preferred_group.clone();
+                let enabled = self.engine.config.bettbox_enabled;
+                let event_tx = self.event_tx.clone();
+                let reply_cell = Arc::new(Mutex::new(Some(reply)));
+                let worker_reply = reply_cell.clone();
+                if std::thread::Builder::new()
+                    .name("cg-bettbox-import".to_string())
+                    .spawn(move || {
+                        let _guard = in_flight;
+                        let summary = match bettbox_win::discover_landing_slots_from_bettbox() {
+                            Some(imported) => match bettbox
+                                .replace_imported_landing_slots(&imported.slots, false)
+                            {
+                                Ok(Some(cnt)) => format!(
+                                    "已从{}读取并导入 {} 个链式落地槽位（密码已 DPAPI 加密）",
+                                    imported.source_label, cnt
+                                ),
+                                Ok(None) => "未检测到可导入的链式落地槽位".into(),
+                                Err(err) => format!("导入 Bettbox 落地槽位失败：{err}"),
+                            },
+                            None => "当前 Bettbox 活跃配置未包含链式落地模板，可直接在下方填写后一键生成同步".into(),
+                        };
+                        let ov = bettbox.get_override();
+                        let slots = bettbox.public_landing_slots();
+                        let mut mihomo = if enabled {
+                            let pref_opt =
+                                (!pref_grp.trim().is_empty()).then_some(pref_grp.as_str());
+                            bettbox_win::inspect_connector_with_slots(Some(&ov), pref_opt, &slots)
+                        } else {
+                            MihomoStatus {
+                                available: false,
+                                note: "Bettbox 连接器联动已在设置中关闭".into(),
+                                landing_slots: slots,
+                                ..MihomoStatus::default()
+                            }
+                        };
+                        hydrate_mihomo_script_sync(&mut mihomo, &bettbox, enabled);
+                        if let Some(tx) = worker_reply.lock().ok().and_then(|mut g| g.take()) {
+                            let _ = event_tx.send(CoordinatorEvent::BettboxConnectorSaved {
+                                summary,
+                                mihomo,
+                                now_secs: now_unix_secs(),
+                                reply: tx,
+                            });
+                        }
+                    })
+                    .is_err()
+                {
+                    if let Some(tx) = reply_cell.lock().ok().and_then(|mut g| g.take()) {
+                        let _ = tx.send(PipeResponse::Error {
+                            code: ErrorCode::Busy,
+                            message: "创建 Bettbox 导入线程失败".into(),
+                            receipt: None,
+                        });
+                    }
+                }
+            }
+            PipeRequest::FixBettboxProcessMode => {
+                let Some(in_flight) = InFlightGuard::try_acquire(&self.bettbox_op_in_flight) else {
+                    let _ = reply.send(PipeResponse::Error {
+                        code: ErrorCode::Busy,
+                        message: "Bettbox 连接器操作正在执行，请稍候".into(),
+                        receipt: None,
+                    });
+                    return;
+                };
+                let ov = self.bettbox.get_override();
+                let slots = self.bettbox.public_landing_slots();
+                let pref_grp = self.engine.config.bettbox_preferred_group.clone();
+                let event_tx = self.event_tx.clone();
+                let reply_cell = Arc::new(Mutex::new(Some(reply)));
+                let worker_reply = reply_cell.clone();
+                let bettbox_for_sync = self.bettbox.clone();
+                let enabled = self.engine.config.bettbox_enabled;
+                if std::thread::Builder::new()
+                    .name("cg-bettbox-fix-proc".to_string())
+                    .spawn(move || {
+                        let _guard = in_flight;
+                        let result = bettbox_win::fix_bettbox_process_mode(Some(&ov));
+                        let pref_opt = (!pref_grp.trim().is_empty()).then_some(pref_grp.as_str());
+                        let mut mihomo =
+                            bettbox_win::inspect_connector_with_slots(Some(&ov), pref_opt, &slots);
+                        hydrate_mihomo_script_sync(&mut mihomo, &bettbox_for_sync, enabled);
+                        if let Some(tx) = worker_reply.lock().ok().and_then(|mut g| g.take()) {
+                            let _ = event_tx.send(CoordinatorEvent::BettboxFixProcessFinished {
+                                result,
+                                mihomo,
+                                now_secs: now_unix_secs(),
+                                reply: tx,
+                            });
+                        }
+                    })
+                    .is_err()
+                {
+                    if let Some(tx) = reply_cell.lock().ok().and_then(|mut g| g.take()) {
+                        let _ = tx.send(PipeResponse::Error {
+                            code: ErrorCode::Busy,
+                            message: "创建 Bettbox 修复线程失败".into(),
+                            receipt: None,
+                        });
+                    }
+                }
+            }
+            PipeRequest::ExportBettboxOverrideScript => {
+                let secret_slots = self.bettbox.secret_landing_slots();
+                let export_res = if cfg!(test) {
+                    bettbox_win::export_bettbox_override_script_to_dirs(
+                        &self.data_dir,
+                        &[],
+                        &secret_slots,
+                    )
+                } else {
+                    bettbox_win::export_bettbox_override_script_with_slots(
+                        &self.data_dir,
+                        &secret_slots,
+                    )
+                };
+                match export_res {
+                    Ok(paths) => {
+                        let primary = paths
+                            .first()
+                            .map(|p| p.to_string_lossy().to_string())
+                            .unwrap_or_default();
+                        let mut receipt = OperationReceipt::new(
+                            format!("bettbox-override-{now}"),
+                            OperationStatus::Verified,
+                        );
+                        receipt.verified_scope = primary.clone();
+                        for (idx, p) in paths.iter().enumerate() {
+                            let ps = p.to_string_lossy().to_string();
+                            receipt.push_item(
+                                format!("override_js_{idx}"),
+                                OperationStatus::Verified,
+                                format!("已写入覆写脚本：{ps}"),
+                            );
+                        }
+                        self.engine.push_log(
+                            now,
+                            LogLevel::Audit,
+                            "bettbox",
+                            &format!(
+                                "已生成并写入 Bettbox AI 防护覆写脚本（共 {} 处）：{primary}",
+                                paths.len()
+                            ),
+                        );
+                        let _ = self
+                            .bettbox
+                            .mark_override_script_exported(bettbox_win::BETTBOX_TEMPLATE_VERSION);
+                        self.mihomo.script_sync_needed = false;
+                        self.mihomo.script_sync_reason.clear();
+                        self.last_bettbox_save_at = Some(Instant::now());
+                        self.engine.last_receipt = Some(receipt.clone());
+                        let next_snap = self.publish_snapshot(snapshot_store, now);
+                        let _ = reply.send(PipeResponse::Ack {
+                            receipt: Some(receipt),
+                            snapshot: Some(Box::new(next_snap)),
+                        });
+                    }
+                    Err(msg) => {
+                        let _ = reply.send(PipeResponse::Error {
+                            code: ErrorCode::IoFailed,
+                            message: msg,
+                            receipt: None,
+                        });
+                    }
+                }
+            }
         }
     }
 
@@ -3197,6 +3756,136 @@ impl RealEngineActor {
             receipt,
             snapshot: Some(Box::new(snap)),
         });
+    }
+
+    fn sync_port_from_mihomo_if_needed(&mut self, now_secs: u64) {
+        if !self.engine.config.bettbox_enabled
+            || !self.engine.config.bettbox_sync_port
+            || !self.mihomo.available
+        {
+            return;
+        }
+        let Some(mp) = self.mihomo.mixed_port.filter(|p| *p > 0) else {
+            return;
+        };
+        if mp == self.engine.config.proxy_port {
+            return;
+        }
+        let old_port = self.engine.config.proxy_port;
+        let mut next_cfg = self.engine.config.clone();
+        next_cfg.proxy_port = mp;
+        self.engine.push_log(
+            now_secs,
+            LogLevel::Audit,
+            "bettbox",
+            &format!("检测到 Bettbox 混合代理端口变更（{old_port} -> {mp}），已自动同步探测端口"),
+        );
+        self.step_and_run(EngineEvent::SaveConfig { next: next_cfg }, now_secs);
+    }
+
+    fn maybe_spawn_auto_failover(&mut self, now_secs: u64) -> bool {
+        if !self.engine.is_tripped()
+            || self.engine.config.monitor_only
+            || !self.engine.config.bettbox_enabled
+            || !self.engine.config.bettbox_auto_failover
+            || !self.mihomo.available
+            || self.mihomo.active_group.trim().is_empty()
+        {
+            return false;
+        }
+
+        let mut allowed_regions = Vec::new();
+        for t in self.engine.config.enabled_targets() {
+            for r in &t.expect_regions {
+                if !allowed_regions.contains(r) {
+                    allowed_regions.push(r.clone());
+                }
+            }
+        }
+
+        let slots = self.bettbox.public_landing_slots();
+        let plan = bettbox_win::plan_chain_failover(
+            &self.mihomo,
+            &slots,
+            &self.failover_tried_relays,
+            &self.failover_tried_landings,
+            &allowed_regions,
+            self.engine.config.bettbox_strict_landing_only,
+        );
+
+        let (stage, target_group, prev_landing, next_node) = match plan {
+            bettbox_win::FailoverPlan::SwitchRelay {
+                selector_group,
+                target_relay_node,
+                landing_node,
+                ..
+            } => (
+                "relay".to_string(),
+                selector_group,
+                Some(landing_node),
+                target_relay_node,
+            ),
+            bettbox_win::FailoverPlan::SwitchLanding {
+                ai_group,
+                target_landing_node,
+                ..
+            } => {
+                let prev = (!self.mihomo.active_node.trim().is_empty())
+                    .then(|| self.mihomo.active_node.clone());
+                ("landing".to_string(), ai_group, prev, target_landing_node)
+            }
+            bettbox_win::FailoverPlan::SwitchRegular {
+                ai_group,
+                target_node,
+            } => {
+                if self.failover_tried_landings.len() >= 3 {
+                    return false;
+                }
+                ("regular".to_string(), ai_group, None, target_node)
+            }
+            bettbox_win::FailoverPlan::HoldBottomLine { reason } => {
+                if !self.bottom_line_notified {
+                    self.bottom_line_notified = true;
+                    self.engine
+                        .push_log(now_secs, LogLevel::Warn, "bettbox", &reason);
+                    self.emit_notification("trip", "Bettbox 严守静态落地底线", &reason, now_secs);
+                }
+                return false;
+            }
+            bettbox_win::FailoverPlan::NoCandidate => return false,
+        };
+
+        let Some(in_flight) = InFlightGuard::try_acquire(&self.auto_failover_in_flight) else {
+            return false;
+        };
+
+        let cfg_rev = self.engine.cfg_rev;
+        let runtime_epoch = self.engine.runtime_epoch;
+        let pref_grp = self.engine.config.bettbox_preferred_group.clone();
+        let ov = self.bettbox.get_override();
+        let event_tx = self.event_tx.clone();
+
+        std::thread::Builder::new()
+            .name("cg-auto-failover".to_string())
+            .spawn(move || {
+                let _guard = in_flight;
+                let result =
+                    bettbox_win::switch_connector_node(Some(&ov), &target_group, &next_node, true);
+                let pref_opt = (!pref_grp.trim().is_empty()).then_some(pref_grp.as_str());
+                let mihomo = bettbox_win::inspect_connector_with_slots(Some(&ov), pref_opt, &slots);
+                let _ = event_tx.send(CoordinatorEvent::AutoFailoverFinished {
+                    cfg_rev,
+                    runtime_epoch,
+                    stage,
+                    group: target_group,
+                    prev_landing,
+                    switched_to: next_node,
+                    result,
+                    mihomo,
+                    now_secs: now_unix_secs(),
+                });
+            })
+            .is_ok()
     }
 
     #[allow(dead_code)]
@@ -3540,6 +4229,9 @@ impl CoordinatorActor for RealEngineActor {
                     cfg_rev != self.engine.cfg_rev || runtime_epoch != self.engine.runtime_epoch;
                 match result {
                     Ok(detail) => {
+                        self.failover_tried_relays.clear();
+                        self.failover_tried_landings.clear();
+                        self.bottom_line_notified = false;
                         let mut receipt = OperationReceipt::new(
                             format!("mihomo-switch-{now_secs}"),
                             OperationStatus::Verified,
@@ -3590,6 +4282,194 @@ impl CoordinatorActor for RealEngineActor {
                     }
                 }
             }
+            CoordinatorEvent::BettboxConnectorSaved {
+                summary,
+                mihomo,
+                now_secs,
+                reply,
+            } => {
+                self.mihomo = mihomo;
+                self.last_bettbox_save_at = Some(Instant::now());
+                let mut receipt = OperationReceipt::new(
+                    format!("bettbox-save-{now_secs}"),
+                    OperationStatus::Verified,
+                );
+                receipt.verified_scope = "bettbox.connector".into();
+                receipt.push_item(
+                    "bettbox_connector",
+                    OperationStatus::Verified,
+                    summary.clone(),
+                );
+                self.engine
+                    .push_log(now_secs, LogLevel::Audit, "bettbox", &summary);
+                self.sync_port_from_mihomo_if_needed(now_secs);
+                self.engine.last_receipt = Some(receipt.clone());
+                let snap = self.publish_snapshot(ctx.snapshot, now_secs);
+                let _ = reply.send(PipeResponse::Ack {
+                    receipt: Some(receipt),
+                    snapshot: Some(Box::new(snap)),
+                });
+            }
+            CoordinatorEvent::BettboxFixProcessFinished {
+                result,
+                mihomo,
+                now_secs,
+                reply,
+            } => {
+                self.mihomo = mihomo;
+                match result {
+                    Ok(msg) => {
+                        let mut receipt = OperationReceipt::new(
+                            format!("bettbox-proc-{now_secs}"),
+                            OperationStatus::Verified,
+                        );
+                        receipt.verified_scope = "bettbox.find_process_mode".into();
+                        receipt.push_item(
+                            "find_process_mode",
+                            OperationStatus::Verified,
+                            msg.clone(),
+                        );
+                        self.engine
+                            .push_log(now_secs, LogLevel::Audit, "bettbox", &msg);
+                        self.engine.last_receipt = Some(receipt.clone());
+                        let snap = self.publish_snapshot(ctx.snapshot, now_secs);
+                        let _ = reply.send(PipeResponse::Ack {
+                            receipt: Some(receipt),
+                            snapshot: Some(Box::new(snap)),
+                        });
+                    }
+                    Err(msg) => {
+                        self.engine.push_log(
+                            now_secs,
+                            LogLevel::Warn,
+                            "bettbox",
+                            &format!("开启 Bettbox 进程查找失败：{msg}"),
+                        );
+                        let _ = self.publish_snapshot(ctx.snapshot, now_secs);
+                        let _ = reply.send(PipeResponse::Error {
+                            code: ErrorCode::IoFailed,
+                            message: msg,
+                            receipt: None,
+                        });
+                    }
+                }
+            }
+            CoordinatorEvent::AutoFailoverFinished {
+                cfg_rev,
+                runtime_epoch,
+                stage,
+                group,
+                prev_landing,
+                switched_to,
+                result,
+                mihomo,
+                now_secs,
+            } => {
+                self.mihomo = mihomo;
+                let stale =
+                    cfg_rev != self.engine.cfg_rev || runtime_epoch != self.engine.runtime_epoch;
+                match result {
+                    Ok(_) if !stale => {
+                        // 仅在切换请求真正被内核接收后才记录已尝试候选，避免瞬时超时误把备用落地永久拉黑
+                        match stage.as_str() {
+                            "relay" => {
+                                if let Some(prev) = prev_landing {
+                                    if !self.failover_tried_landings.contains(&prev) {
+                                        self.failover_tried_landings.push(prev);
+                                    }
+                                }
+                                if !self.failover_tried_relays.contains(&switched_to) {
+                                    self.failover_tried_relays.push(switched_to.clone());
+                                }
+                            }
+                            "landing" => {
+                                if let Some(prev) = prev_landing {
+                                    if !self.failover_tried_landings.contains(&prev) {
+                                        self.failover_tried_landings.push(prev);
+                                    }
+                                }
+                                if !self.failover_tried_landings.contains(&switched_to) {
+                                    self.failover_tried_landings.push(switched_to.clone());
+                                }
+                                self.failover_tried_relays.clear();
+                            }
+                            _ => {
+                                if !self.failover_tried_landings.contains(&switched_to) {
+                                    self.failover_tried_landings.push(switched_to.clone());
+                                }
+                            }
+                        }
+                        self.auto_failovers_total = self.auto_failovers_total.saturating_add(1);
+                        let msg = match stage.as_str() {
+                            "relay" => {
+                                self.relay_failovers_total =
+                                    self.relay_failovers_total.saturating_add(1);
+                                format!(
+                                    "一级链式自愈（保静态 IP）：已将前置中转 [{group}] 切换至「{switched_to}」，正在触发安全复检解封"
+                                )
+                            }
+                            "landing" => {
+                                self.landing_failovers_total =
+                                    self.landing_failovers_total.saturating_add(1);
+                                format!(
+                                    "二级链式自愈：已将策略组 [{group}] 切换至备用静态落地「{switched_to}」，正在触发安全复检解封"
+                                )
+                            }
+                            _ => format!(
+                                "Bettbox 故障自愈：已将策略组 [{group}] 自动切换至备选节点「{switched_to}」，正在触发安全复检解封"
+                            ),
+                        };
+                        self.engine
+                            .push_log(now_secs, LogLevel::Audit, "bettbox", &msg);
+                        if self.engine.is_tripped() {
+                            self.step_and_run(EngineEvent::RecoverSafeFlowA, now_secs);
+                        }
+                    }
+                    Ok(_) => {}
+                    Err(err) => {
+                        self.engine.push_log(
+                            now_secs,
+                            LogLevel::Warn,
+                            "bettbox",
+                            &format!("Bettbox 自动故障切换至「{switched_to}」失败：{err}"),
+                        );
+                    }
+                }
+                let _ = self.publish_snapshot(ctx.snapshot, now_secs);
+            }
+            CoordinatorEvent::BettboxPatrol(report) => {
+                if report.cfg_rev != self.engine.cfg_rev
+                    || report.runtime_epoch != self.engine.runtime_epoch
+                {
+                    return ActorControl::Continue;
+                }
+                if let Some(msg) = report.auto_fixed_process_mode {
+                    self.mihomo.find_process_mode = "strict".into();
+                    self.engine.push_log(
+                        report.now_secs,
+                        LogLevel::Audit,
+                        "bettbox",
+                        &format!("Bettbox 自检修复：{msg}"),
+                    );
+                }
+                if !report.closed_leaks.is_empty() {
+                    self.direct_leaks_closed_total = self
+                        .direct_leaks_closed_total
+                        .saturating_add(report.closed_leaks.len() as u64);
+                    for item in &report.closed_leaks {
+                        self.engine.push_log(
+                            report.now_secs,
+                            LogLevel::Warn,
+                            "bettbox",
+                            &format!(
+                                "已秒断受保护进程公网直连连接：{} -> {}",
+                                item.process_path, item.destination
+                            ),
+                        );
+                    }
+                }
+                let _ = self.publish_snapshot(ctx.snapshot, report.now_secs);
+            }
             CoordinatorEvent::RoundFinished {
                 cfg_rev,
                 runtime_epoch,
@@ -3638,8 +4518,15 @@ impl CoordinatorActor for RealEngineActor {
                     },
                     now_secs,
                 );
-                let snap = self.publish_snapshot(ctx.snapshot, now_secs);
+                let mut snap = self.publish_snapshot(ctx.snapshot, now_secs);
                 if accepted_round {
+                    if snap.all_enabled_pass() {
+                        self.failover_tried_relays.clear();
+                        self.failover_tried_landings.clear();
+                        self.bottom_line_notified = false;
+                    } else if self.maybe_spawn_auto_failover(now_secs) {
+                        snap = self.publish_snapshot(ctx.snapshot, now_secs);
+                    }
                     self.fulfill_round_waiters(&snap, now_secs);
                 } else {
                     self.flush_superseded_waiters(&snap);
@@ -3659,7 +4546,13 @@ impl CoordinatorActor for RealEngineActor {
 
                 self.cached_agents = bundle.agents;
                 self.leak_shield = bundle.leak_shield;
-                self.mihomo = bundle.mihomo;
+                let just_saved_bettbox = self
+                    .last_bettbox_save_at
+                    .is_some_and(|t| t.elapsed() < Duration::from_secs(3));
+                if !just_saved_bettbox {
+                    self.mihomo = bundle.mihomo;
+                }
+                self.sync_port_from_mihomo_if_needed(bundle.now_secs);
                 let effective_leak = if self.in_wake_grace(bundle.now_secs) && bundle.leak.leaked()
                 {
                     LeakReport::not_applicable(
@@ -4236,12 +5129,41 @@ impl BackgroundMonitorHandle {
         telemetry_interval: Duration,
         update_check_interval: Duration,
     ) -> Self {
+        let bettbox = Arc::new(BettboxStore::load(&data_dir));
+        Self::start_with_bettbox(
+            coordinator,
+            driver,
+            process_scanner,
+            bettbox,
+            data_dir,
+            enable_initial_tick,
+            telemetry_interval,
+            update_check_interval,
+        )
+    }
+
+    /// Spawns the background scheduler + telemetry loop sharing the live [`BettboxStore`] without redundant disk/DPAPI reloads.
+    #[allow(clippy::too_many_arguments)]
+    pub fn start_with_bettbox(
+        coordinator: CoordinatorHandle,
+        driver: Arc<dyn PlatformDriver>,
+        process_scanner: Arc<ProcessScanner>,
+        bettbox: Arc<BettboxStore>,
+        data_dir: PathBuf,
+        enable_initial_tick: bool,
+        telemetry_interval: Duration,
+        update_check_interval: Duration,
+    ) -> Self {
         let stop_flag = Arc::new(AtomicBool::new(false));
         let stop_signal = Arc::new((Mutex::new(false), Condvar::new()));
 
         let t_flag = stop_flag.clone();
         let t_sig = stop_signal.clone();
         let journal = JournalStore::new(data_dir);
+        let claude_dir_cached = process_win::claude_covered_dirs()
+            .into_iter()
+            .next()
+            .map(|d| d.to_string_lossy().to_ascii_lowercase());
 
         let thread = std::thread::Builder::new()
             .name("cg-monitor-loop".to_string())
@@ -4253,6 +5175,10 @@ impl BackgroundMonitorHandle {
                     Instant::now()
                 };
                 let mut last_telemetry: Option<Instant> = None;
+                let mut cached_local_versions: Option<(
+                    Instant,
+                    update_check::LocalClientVersions,
+                )> = None;
                 let last_upd_check: Arc<Mutex<Option<Instant>>> = Arc::new(Mutex::new(None));
                 let auto_upd_in_flight = Arc::new(AtomicBool::new(false));
                 let mut desktop_gone_since: Option<Instant> = None;
@@ -4287,13 +5213,9 @@ impl BackgroundMonitorHandle {
                             snap.tripped.as_ref(),
                         );
 
-                        let claude_dir_l = process_win::claude_covered_dirs()
-                            .into_iter()
-                            .next()
-                            .map(|d| d.to_string_lossy().to_ascii_lowercase());
                         let pid_map = procs.guarded_agent_pids(
                             &snap.config.guarded_agents,
-                            claude_dir_l.as_deref(),
+                            claude_dir_cached.as_deref(),
                         );
                         let access_info = access_win::AccessInfo::from(&snap.access);
                         let leak =
@@ -4316,8 +5238,23 @@ impl BackgroundMonitorHandle {
                             now,
                         );
 
-                        let local_clients = local_client_versions();
+                        let local_clients = match cached_local_versions {
+                            Some((ref ts, ref cached))
+                                if ts.elapsed() < LOCAL_CLIENT_VERSION_CACHE_TTL =>
+                            {
+                                cached.clone()
+                            }
+                            _ => {
+                                let fresh = local_client_versions();
+                                cached_local_versions = Some((Instant::now(), fresh.clone()));
+                                fresh
+                            }
+                        };
                         let mut local_updates = snap.updates.clone();
+                        sync_claudeguard_update_repo(
+                            &mut local_updates.claudeguard,
+                            &snap.config.self_update_repo,
+                        );
                         hydrate_local_updates(
                             &mut local_updates,
                             &snap.version,
@@ -4333,7 +5270,70 @@ impl BackgroundMonitorHandle {
                         } else {
                             LeakShieldStatus::default()
                         };
-                        let mihomo = mihomo_win::inspect_mihomo();
+                        let mihomo = if snap.config.bettbox_enabled {
+                            let ov = bettbox.get_override();
+                            let slots = bettbox.public_landing_slots();
+                            let pref_opt = (!snap.config.bettbox_preferred_group.trim().is_empty())
+                                .then_some(snap.config.bettbox_preferred_group.as_str());
+                            let mut st = bettbox_win::inspect_connector_with_slots(
+                                Some(&ov),
+                                pref_opt,
+                                &slots,
+                            );
+                            if st.available {
+                                let mut auto_fixed_process_mode = None;
+                                if snap.config.bettbox_ensure_find_process
+                                    && st.find_process_mode == "off"
+                                {
+                                    if let Ok(msg) =
+                                        bettbox_win::fix_bettbox_process_mode(Some(&ov))
+                                    {
+                                        st.find_process_mode = "strict".into();
+                                        auto_fixed_process_mode = Some(msg);
+                                    }
+                                }
+                                let closed_leaks = if snap.lifecycle == Lifecycle::Armed
+                                    && !snap.config.guarded_agents.is_empty()
+                                {
+                                    let cli_ids =
+                                        paired_clis_for_agents(&snap.config.guarded_agents);
+                                    let claude_ref = claude_dir_cached.as_deref();
+                                    bettbox_win::audit_and_close_direct_leaks(
+                                        Some(&ov),
+                                        |name_l, path_l| {
+                                            snap.config.guarded_agents.iter().any(|aid| {
+                                                cg_core::agents::gui_agent_matches(
+                                                    aid, name_l, path_l, claude_ref,
+                                                )
+                                            }) || cli_ids.iter().any(|cid| {
+                                                cg_core::agents::cli_agent_matches(
+                                                    cid, name_l, path_l, "",
+                                                )
+                                            })
+                                        },
+                                    )
+                                } else {
+                                    Vec::new()
+                                };
+                                if auto_fixed_process_mode.is_some() || !closed_leaks.is_empty() {
+                                    coordinator.try_send_bettbox_patrol(BettboxPatrolReport {
+                                        cfg_rev: snap.cfg_rev,
+                                        runtime_epoch: snap.runtime_epoch,
+                                        closed_leaks,
+                                        auto_fixed_process_mode,
+                                        now_secs: now,
+                                    });
+                                }
+                            }
+                            hydrate_mihomo_script_sync(&mut st, &bettbox, true);
+                            st
+                        } else {
+                            MihomoStatus {
+                                available: false,
+                                note: "Bettbox 连接器联动已在设置中关闭".into(),
+                                ..MihomoStatus::default()
+                            }
+                        };
 
                         coordinator.try_send_telemetry(TelemetryBundle {
                             cfg_rev: snap.cfg_rev,
@@ -7239,5 +8239,126 @@ mod tests {
             "post-wake grace window must suppress false leak-trips while TUN/Wi-Fi reconnects"
         );
         coord2.shutdown();
+    }
+
+    #[test]
+    fn keep_antigravity_alive_on_trip_quarantines_without_killing_antigravity() {
+        let dir = tempfile::tempdir().unwrap();
+        let driver = Arc::new(ControllableDriver::new());
+        driver.gui_exes.lock().unwrap().insert(
+            "claude".into(),
+            vec![PathBuf::from(r"C:\Apps\Claude\claude.exe")],
+        );
+        driver.gui_exes.lock().unwrap().insert(
+            "antigravity".into(),
+            vec![PathBuf::from(r"C:\Apps\Antigravity\Antigravity.exe")],
+        );
+        driver.mock_gui_identities.lock().unwrap().insert(
+            "claude".into(),
+            vec![ProcessIdentity {
+                pid: 3001,
+                start_time: 20,
+                exe_path: r"C:\Apps\Claude\claude.exe".into(),
+            }],
+        );
+        driver.mock_gui_identities.lock().unwrap().insert(
+            "antigravity".into(),
+            vec![ProcessIdentity {
+                pid: 3002,
+                start_time: 21,
+                exe_path: r"C:\Apps\Antigravity\Antigravity.exe".into(),
+            }],
+        );
+
+        let pass = Arc::new(AtomicBool::new(true));
+        let runner = Arc::new(DelayedProbeRunner {
+            gate_tx: None,
+            release_rx: None,
+            pass: pass.clone(),
+            ip_on_pass: "198.51.100.98".into(),
+        });
+        let recovery = Arc::new(MockRecoveryExecutor::new(MockRecoveryState::default()));
+        let coord = boot_actor(dir.path(), driver.clone(), runner, recovery);
+
+        let mut cfg = make_cfg("US");
+        cfg.guarded_agents = vec!["claude".into(), "antigravity".into()];
+        cfg.kill_on_fail = true;
+        cfg.quarantine_on_fail = true;
+        cfg.keep_antigravity_alive_on_trip = true;
+        cfg.trip_threshold = 1;
+        assert!(matches!(
+            coord.dispatch(PipeRequest::CompleteOnboarding { config: cfg }),
+            PipeResponse::Ack { .. }
+        ));
+        assert!(matches!(
+            coord.dispatch(PipeRequest::RecheckNow { target_id: None }),
+            PipeResponse::Ack { .. }
+        ));
+        assert_eq!(coord.snapshot().protection, ProtectionState::Monitoring);
+
+        // Trigger trip: Claude must be killed, Antigravity must NOT be killed, BOTH must be quarantined!
+        pass.store(false, Ordering::Release);
+        assert!(matches!(
+            coord.dispatch(PipeRequest::RecheckNow { target_id: None }),
+            PipeResponse::Ack { .. }
+        ));
+        let snap = coord.snapshot();
+        assert!(snap.is_tripped());
+        let killed_gui = driver.gui_killed_calls.lock().unwrap().clone();
+        assert_eq!(killed_gui, vec!["claude".to_string()]);
+        let rules = driver
+            .firewall()
+            .enumerate_rules("ClaudeGuard")
+            .expect("enumerate rules");
+        assert!(
+            rules
+                .iter()
+                .any(|r| r.program.to_ascii_lowercase().contains("antigravity.exe")),
+            "antigravity must still be quarantined via Windows Firewall"
+        );
+
+        // Save landing slot A via IPC and export full Bettbox chain override script
+        assert!(matches!(
+            coord.dispatch(PipeRequest::SaveBettboxLandingSlot {
+                slot: crate::protocol::LandingSlotInput {
+                    slot: "A".into(),
+                    name: "美国住宅测试-A".into(),
+                    enabled: true,
+                    server: "198.51.100.11".into(),
+                    port: 9868,
+                    username: "demo-u".into(),
+                    password: Some("demo-p".into()),
+                    clear_password: false,
+                    udp: true,
+                },
+            }),
+            PipeResponse::Ack { .. }
+        ));
+        assert!(coord
+            .snapshot()
+            .mihomo
+            .landing_slots
+            .iter()
+            .any(|s| s.slot == "A" && s.name == "美国住宅测试-A" && s.has_password));
+
+        match coord.dispatch(PipeRequest::ExportBettboxOverrideScript) {
+            PipeResponse::Ack {
+                receipt: Some(rec), ..
+            } => {
+                assert!(
+                    rec.verified_scope.ends_with("claudeguard-ai-guard.js")
+                        || rec
+                            .verified_scope
+                            .ends_with("claudeguard-bettbox-override.js")
+                );
+                let content = std::fs::read_to_string(&rec.verified_scope).unwrap();
+                assert!(content.contains("\"美国住宅测试-A\""));
+                assert!(content.contains("\"198.51.100.11\""));
+                assert!(content.contains("PROCESS-NAME,Antigravity.exe,AI"));
+            }
+            other => panic!("expected Ack with receipt for override script export, got {other:?}"),
+        }
+
+        coord.shutdown();
     }
 }

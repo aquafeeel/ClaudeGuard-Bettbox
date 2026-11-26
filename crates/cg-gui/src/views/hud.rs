@@ -409,29 +409,89 @@ pub fn render_hud(
             )
             .into_any_element()
     } else {
+        let mihomo_opt = snap.as_deref().map(|s| &s.mihomo);
+        let bb_on = snap.as_deref().is_some_and(|s| s.config.bettbox_enabled);
+        let (bar_dot, bar_text, bar_right) = if bb_on
+            && let Some(m) = mihomo_opt
+            && m.available
+        {
+            if m.find_process_mode.eq_ignore_ascii_case("off") {
+                (
+                    p.badge_warn.dot,
+                    "Bettbox · 查找进程未开（点此修复）".to_string(),
+                    "去开启 →".to_string(),
+                )
+            } else if let Some(ref chain) = m.active_chain {
+                let d_txt = chain
+                    .relay_delay_ms
+                    .map(|d| format!("{d}ms"))
+                    .unwrap_or_else(|| "链式".into());
+                (
+                    p.badge_pass.dot,
+                    format!("链式 · {} → {}", chain.relay_node, chain.landing_node),
+                    d_txt,
+                )
+            } else {
+                let d_txt = m
+                    .active_delay_ms
+                    .map(|d| format!("{d}ms"))
+                    .unwrap_or_else(|| "在线".into());
+                (
+                    p.badge_pass.dot,
+                    format!("Bettbox · [{}] {}", m.active_group, m.active_node),
+                    d_txt,
+                )
+            }
+        } else {
+            (
+                dot_rgb,
+                "Bettbox 门禁守护就绪".to_string(),
+                format!("探测 · {}", proj.hero.checked_age_text),
+            )
+        };
+        let ctrl_bb_jump = ctrl.clone();
         inset_box(p)
+            .id("hud-bettbox-bar")
+            .cursor_pointer()
             .flex_row()
             .items_center()
             .justify_between()
             .px(px(10.))
             .py(px(6.5))
+            .hover(|s| s.opacity(0.92))
             .child(
                 div()
                     .flex()
                     .items_center()
+                    .min_w(px(0.))
+                    .flex_1()
                     .gap(px(6.))
-                    .child(status_dot(dot_rgb, 5.5))
+                    .child(status_dot(bar_dot, 5.5))
                     .child(
                         div()
+                            .truncate()
                             .text_size(px(10.5))
                             .text_color(rgb(p.text_secondary))
-                            .child("只读探测 · 不改代理策略"),
+                            .child(bar_text),
                     ),
             )
             .child(
-                mono_tabular(format!("探测 · {}", proj.hero.checked_age_text))
+                mono_tabular(bar_right)
+                    .flex_shrink_0()
                     .text_size(px(10.))
                     .text_color(rgb(p.text_muted)),
+            )
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(move |_, _, window, cx| {
+                    ctrl_bb_jump.update(cx, |c, cx| {
+                        c.env_tab = EnvSubTab::Bettbox;
+                        c.set_nav(NavSection::Environment, cx);
+                        c.hud_window = None;
+                    });
+                    open_console_window(ctrl_bb_jump.clone(), cx);
+                    window.remove_window();
+                }),
             )
             .into_any_element()
     };

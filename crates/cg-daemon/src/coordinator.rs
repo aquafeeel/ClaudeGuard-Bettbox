@@ -82,6 +82,16 @@ pub struct TelemetryBundle {
     pub now_secs: u64,
 }
 
+/// Off-thread Bettbox patrol report carrying closed direct leaks and auto-repaired process mode.
+#[derive(Clone, Debug)]
+pub struct BettboxPatrolReport {
+    pub cfg_rev: u64,
+    pub runtime_epoch: u64,
+    pub closed_leaks: Vec<cg_platform::bettbox_win::ClosedDirectLeak>,
+    pub auto_fixed_process_mode: Option<String>,
+    pub now_secs: u64,
+}
+
 /// Events serialized by the single-writer coordinator thread.
 pub enum CoordinatorEvent {
     Pipe {
@@ -125,6 +135,30 @@ pub enum CoordinatorEvent {
         now_secs: u64,
         reply: SyncSender<PipeResponse>,
     },
+    BettboxConnectorSaved {
+        summary: String,
+        mihomo: MihomoStatus,
+        now_secs: u64,
+        reply: SyncSender<PipeResponse>,
+    },
+    BettboxFixProcessFinished {
+        result: Result<String, String>,
+        mihomo: MihomoStatus,
+        now_secs: u64,
+        reply: SyncSender<PipeResponse>,
+    },
+    AutoFailoverFinished {
+        cfg_rev: u64,
+        runtime_epoch: u64,
+        stage: String,
+        group: String,
+        prev_landing: Option<String>,
+        switched_to: String,
+        result: Result<String, String>,
+        mihomo: MihomoStatus,
+        now_secs: u64,
+    },
+    BettboxPatrol(BettboxPatrolReport),
     Telemetry(Box<TelemetryBundle>),
     UpdatesChecked {
         summary: Box<UpdateSummary>,
@@ -244,6 +278,13 @@ impl CoordinatorHandle {
             let _ = self
                 .tx
                 .try_send(CoordinatorEvent::Telemetry(Box::new(bundle)));
+        }
+    }
+
+    /// Enqueues off-thread Bettbox connection-audit and process-mode patrol events (non-blocking).
+    pub fn try_send_bettbox_patrol(&self, report: BettboxPatrolReport) {
+        if !self.stopped.load(Ordering::Acquire) {
+            let _ = self.tx.try_send(CoordinatorEvent::BettboxPatrol(report));
         }
     }
 

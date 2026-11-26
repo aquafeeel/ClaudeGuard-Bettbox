@@ -1,0 +1,89 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+  CG_SELF_UPDATE_REPO: aquafeeel/ClaudeGuard-Bettbox
+
+jobs:
+  build-windows-release:
+    name: Build Windows x64 Installer & Portable
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust 1.98.1 toolchain
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.98.1"
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+
+      - name: Run workspace & GUI tests
+        shell: pwsh
+        run: |
+          cargo test --workspace --locked
+          cargo test --locked --bins --manifest-path crates/cg-gui/Cargo.toml
+
+      - name: Build Release binaries
+        shell: pwsh
+        run: |
+          cargo build --release --locked --bins
+          cargo build --release --locked --manifest-path crates/cg-gui/Cargo.toml
+          Copy-Item "crates/cg-gui/target/release/claudeguard-gui.exe" "target/release/claudeguard-gui.exe" -Force
+
+      - name: Package Inno Setup Installer & Portable Archive
+        shell: pwsh
+        run: |
+          $rawTag = "${{ github.ref_name }}"
+          $ver = $rawTag.TrimStart('v', 'V')
+          if ([string]::IsNullOrWhiteSpace($ver)) {
+            $ver = "4.2.0"
+          }
+          iscc "/DMyAppVersionStr=$ver" claude-guard.iss
+
+          $portableDir = "installer/ClaudeGuard-Bettbox-v$ver-win-x64-portable"
+          New-Item -ItemType Directory -Force -Path $portableDir | Out-Null
+          Copy-Item "target/release/claudeguard-daemon.exe","target/release/claudeguard-gui.exe","target/release/claudeguard-cli.exe" $portableDir -Force
+          Copy-Item "README.zh-CN.md","LICENSE" $portableDir -Force -ErrorAction SilentlyContinue
+          $zipPath = "installer/ClaudeGuard-Bettbox-v$ver-win-x64-portable.zip"
+          Compress-Archive -Path "$portableDir/*" -DestinationPath $zipPath -Force
+
+          $setupExe = "installer/ClaudeGuard-v$ver-setup.exe"
+          $hashes = @()
+          foreach ($f in @($setupExe, $zipPath)) {
+            $h = (Get-FileHash -Algorithm SHA256 $f).Hash.ToLowerInvariant()
+            $n = [System.IO.Path]::GetFileName($f)
+            $hashes += "$h  $n"
+          }
+          Set-Content -Path "installer/SHA256SUMS.txt" -Value ($hashes -join "`n") -Encoding UTF8
+
+      - name: Upload GitHub Release Assets
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        shell: pwsh
+        run: |
+          $tag = "${{ github.ref_name }}"
+          $ver = $tag.TrimStart('v', 'V')
+          $files = @(
+            "installer/ClaudeGuard-v$ver-setup.exe",
+            "installer/ClaudeGuard-Bettbox-v$ver-win-x64-portable.zip",
+            "installer/SHA256SUMS.txt"
+          )
+          gh release view $tag 2>$null
+          if ($LASTEXITCODE -eq 0) {
+            gh release upload $tag @files --clobber
+          } else {
+            gh release create $tag @files --title "ClaudeGuard-Bettbox $tag" --generate-notes
+          }

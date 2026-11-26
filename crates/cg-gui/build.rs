@@ -161,6 +161,10 @@ fn main() {
         return;
     }
 
+    // Windows MSVC 默认主线程栈仅 1 MiB，Debug 模式渲染多层 GPUI 组件易触发栈溢出；
+    // 统一扩大主线程栈至 8 MiB（对齐 Linux / macOS 默认值）。
+    println!("cargo:rustc-link-arg-bin=claudeguard-gui=/STACK:8388608");
+
     let Some(rc_exe) = find_rc_exe() else {
         println!(
             "cargo:warning=Windows SDK rc.exe not found; claudeguard-gui built without ICON/VERSIONINFO resources"

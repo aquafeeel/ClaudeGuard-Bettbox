@@ -2,17 +2,20 @@
 
 pub use cg_protocol::{
     AccessEvidence, AccessLevel, AgentKind, AgentRuntimeStatus, AnchorKind, AntigravityProxyState,
-    AntigravityProxyStatus, AppliedEnv, BUILTIN_TARGET_IDS, CONFIG_VERSION, ComponentUpdateStatus,
-    Config, CutMode, DEFAULT_PIPE_NAME, DefenseCheckItem, DefenseSelfCheck, EnvCheck, EnvInfo,
-    ErrorCode, FeishuStatus, FrameError, GuardSnapshot, KNOWN_GUI_AGENT_IDS, LeakConn, LeakReport,
+    AntigravityProxyStatus, AppliedEnv, BUILTIN_TARGET_IDS, CONFIG_VERSION,
+    CUSTOM_UNBOUND_REPO_LABEL, ComponentUpdateStatus, Config, CutMode,
+    DEFAULT_FORK_SELF_UPDATE_REPO, DEFAULT_PIPE_NAME, DefenseCheckItem, DefenseSelfCheck, EnvCheck,
+    EnvInfo, ErrorCode, FeishuStatus, FrameError, GuardSnapshot, KNOWN_GUI_AGENT_IDS,
+    LandingChainTopology, LandingSlotInput, LandingSlotPublic, LeakConn, LeakReport,
     LeakShieldStatus, Lifecycle, LogEntry, LogLevel, MAX_FRAME_BYTES, MihomoNodeInfo, MihomoStatus,
     NotifyPrefs, OnboardingOption, OnboardingProbeResult, OnboardingStrategy, OperationItemReceipt,
     OperationReceipt, OperationStatus, PipeRequest, PipeResponse, PolicyPreset, PolicyVerdict,
     ProbeResult, ProtectionState, SNAPSHOT_SCHEMA_VERSION, SelfCheckStatus, Target, TargetState,
     TargetStatus, ThemeMode, TimelineBucket, TimelineStatus, ToastNotificationEvent, TripInfo,
-    UpdateCheckPhase, UpdateSummary, clean_guarded_agents, decode_frame, default_builtin_targets,
-    encode_frame, ensure_builtin_targets, is_known_region, normalize_ip, normalize_ip_or_cidr,
-    normalize_region, read_frame, region_name, try_decode_frame, write_frame,
+    UNBOUND_SELF_UPDATE_SENTINEL, UpdateCheckPhase, UpdateSummary, clean_guarded_agents,
+    decode_frame, default_builtin_targets, encode_frame, ensure_builtin_targets, is_known_region,
+    normalize_github_repo_slug, normalize_ip, normalize_ip_or_cidr, normalize_region, read_frame,
+    region_name, try_decode_frame, write_frame,
 };
 use std::net::{IpAddr, Ipv4Addr};
 

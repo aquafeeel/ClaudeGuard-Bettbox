@@ -9,12 +9,18 @@ use std::time::Duration;
 
 use cg_protocol::{MihomoNodeInfo, MihomoStatus};
 
-const DEFAULT_LOOPBACK_PORTS: [u16; 3] = [9090, 9097, 9091];
+const DEFAULT_LOOPBACK_PORTS: [u16; 4] = [9090, 9093, 9097, 9091];
 const MAX_CANDIDATE_NODES: usize = 64;
-const PREFERRED_GROUPS: [&str; 9] = [
+const PREFERRED_GROUPS: [&str; 15] = [
+    "🛡️ ai 静态严选",
+    "ai 静态严选",
+    "ai 严选",
+    "antigravity",
     "claude",
     "ai",
     "openai",
+    "默认代理",
+    "手动选择",
     "proxy",
     "节点选择",
     "代理选择",
@@ -22,6 +28,32 @@ const PREFERRED_GROUPS: [&str; 9] = [
     "select",
     "global",
 ];
+
+fn is_auxiliary_or_blocked_selector(name: &str, val: &serde_json::Value) -> bool {
+    if val.get("hidden").and_then(|h| h.as_bool()) == Some(true) {
+        return true;
+    }
+    let trimmed = name.trim();
+    if trimmed.eq_ignore_ascii_case("AdBlock")
+        || trimmed == "直连"
+        || trimmed.eq_ignore_ascii_case("DIRECT")
+        || trimmed.eq_ignore_ascii_case("REJECT")
+    {
+        return true;
+    }
+    if let Some(code) = trimmed.strip_prefix("链式落地") {
+        let up = code.trim().to_ascii_uppercase();
+        if matches!(up.as_str(), "A" | "B" | "C" | "D" | "E") {
+            return true;
+        }
+    }
+    for suffix in ["-A", "-B", "-C", "-D", "-E"] {
+        if trimmed.ends_with(suffix) && trimmed.len() > suffix.len() {
+            return true;
+        }
+    }
+    false
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ControllerEndpoint {
@@ -272,7 +304,7 @@ fn pipe_only_diagnostic_note(pipe_name: &str) -> String {
     )
 }
 
-fn build_loopback_agent() -> ureq::Agent {
+pub(crate) fn build_loopback_agent() -> ureq::Agent {
     ureq::AgentBuilder::new()
         .timeout_connect(Duration::from_millis(150))
         .timeout_read(Duration::from_millis(1000))
@@ -282,7 +314,7 @@ fn build_loopback_agent() -> ureq::Agent {
         .build()
 }
 
-fn apply_auth(req: ureq::Request, secret: Option<&str>) -> ureq::Request {
+pub(crate) fn apply_auth(req: ureq::Request, secret: Option<&str>) -> ureq::Request {
     if let Some(sec) = secret.map(str::trim).filter(|s| !s.is_empty()) {
         req.set("Authorization", &format!("Bearer {sec}"))
     } else {
@@ -325,6 +357,16 @@ pub fn parse_proxies_json(
     core_name: &str,
     body: &str,
 ) -> Option<MihomoStatus> {
+    parse_proxies_json_with_pref(controller_url, core_name, body, None)
+}
+
+/// Parses Clash/Mihomo `GET /proxies` JSON with an optional user-pinned Selector group name.
+pub fn parse_proxies_json_with_pref(
+    controller_url: &str,
+    core_name: &str,
+    body: &str,
+    preferred_group: Option<&str>,
+) -> Option<MihomoStatus> {
     let root: serde_json::Value = serde_json::from_str(body).ok()?;
     let proxies = root.get("proxies")?.as_object()?;
 
@@ -347,13 +389,48 @@ pub fn parse_proxies_json(
         });
     }
 
-    selectors.sort_by_key(|(name, _)| {
-        let low = name.to_ascii_lowercase();
-        PREFERRED_GROUPS
-            .iter()
-            .position(|pref| group_matches_pref(&low, pref))
-            .unwrap_or(99)
+    let pinned_clean = preferred_group.map(str::trim).filter(|s| !s.is_empty());
+    selectors.retain(|(name, val)| {
+        if let Some(pin) = pinned_clean {
+            if name.eq_ignore_ascii_case(pin) {
+                return true;
+            }
+        }
+        !is_auxiliary_or_blocked_selector(name, val)
     });
+    if selectors.is_empty() {
+        selectors = proxies
+            .iter()
+            .filter(|(_, v)| {
+                v.get("type")
+                    .and_then(|t| t.as_str())
+                    .is_some_and(|t| t.eq_ignore_ascii_case("Selector"))
+            })
+            .collect();
+    }
+    selectors.sort_by(|(name_a, _), (name_b, _)| {
+        let rank_of = |name: &String| -> usize {
+            if let Some(pin) = pinned_clean {
+                if name.as_str() == pin {
+                    return 0;
+                }
+                if name.eq_ignore_ascii_case(pin) {
+                    return 1;
+                }
+            }
+            let low = name.to_ascii_lowercase();
+            PREFERRED_GROUPS
+                .iter()
+                .position(|pref| group_matches_pref(&low, pref))
+                .map(|idx| idx + 2)
+                .unwrap_or(99)
+        };
+        rank_of(name_a)
+            .cmp(&rank_of(name_b))
+            .then_with(|| name_a.cmp(name_b))
+    });
+
+    let groups: Vec<String> = selectors.iter().map(|(n, _)| (*n).clone()).collect();
 
     let (group_name, group_val) = selectors[0];
     let active_node = group_val
@@ -421,64 +498,30 @@ pub fn parse_proxies_json(
         active_node,
         active_delay_ms,
         candidates,
+        groups,
         note,
+        ..MihomoStatus::default()
     })
 }
 
-/// Probes discovered loopback Mihomo/Clash controllers and returns live node status.
-pub fn inspect_mihomo() -> MihomoStatus {
-    let agent = build_loopback_agent();
-    let (endpoints, pipe_hint) = discover_endpoints_and_pipe();
-    for ep in endpoints {
-        let ver_url = format!("{}/version", ep.base_url);
-        let Ok(ver_resp) = apply_auth(agent.get(&ver_url), ep.secret.as_deref()).call() else {
-            continue;
-        };
-        if ver_resp.status() != 200 {
-            continue;
-        }
-        let ver_text = ver_resp.into_string().unwrap_or_default();
-        let ver_json: serde_json::Value = serde_json::from_str(&ver_text).unwrap_or_default();
-        let is_meta = ver_json
-            .get("meta")
-            .and_then(|v| v.as_bool())
-            .unwrap_or(false);
-        let ver_str = ver_json
-            .get("version")
-            .and_then(|v| v.as_str())
-            .unwrap_or("");
-        let core_name = if is_meta {
-            format!("Mihomo {ver_str}").trim().to_string()
-        } else if !ver_str.is_empty() {
-            format!("Clash {ver_str}")
-        } else {
-            "Clash / Mihomo".into()
-        };
-
-        let prox_url = format!("{}/proxies", ep.base_url);
-        if let Ok(prox_resp) = apply_auth(agent.get(&prox_url), ep.secret.as_deref()).call() {
-            if let Ok(body) = prox_resp.into_string() {
-                if let Some(status) = parse_proxies_json(&ep.base_url, &core_name, &body) {
-                    return status;
-                }
-            }
-        }
-    }
-
-    let note = match pipe_hint {
-        Some(pipe_name) => pipe_only_diagnostic_note(&pipe_name),
-        None => {
-            "未检测到本机 Mihomo / Clash 外部控制接口（支持 127.0.0.1:9090/9097 自动发现）".into()
-        }
-    };
-    MihomoStatus {
-        available: false,
-        note,
-        ..MihomoStatus::default()
-    }
+pub(crate) fn discover_legacy_endpoints_and_pipe() -> (Vec<ControllerEndpoint>, Option<String>) {
+    discover_endpoints_and_pipe()
 }
 
-fn percent_encode_segment(raw: &str) -> String {
+pub(crate) fn default_loopback_ports() -> &'static [u16] {
+    &DEFAULT_LOOPBACK_PORTS
+}
+
+pub(crate) fn format_pipe_only_note(pipe_name: &str) -> String {
+    pipe_only_diagnostic_note(pipe_name)
+}
+
+/// Probes discovered loopback Mihomo/Clash/Bettbox controllers and returns live node status.
+pub fn inspect_mihomo() -> MihomoStatus {
+    crate::bettbox_win::inspect_connector(None, None)
+}
+
+pub(crate) fn percent_encode_segment(raw: &str) -> String {
     let mut out = String::with_capacity(raw.len() * 3);
     for b in raw.as_bytes() {
         if b.is_ascii_alphanumeric() || matches!(*b, b'-' | b'_' | b'.' | b'~') {
@@ -572,17 +615,7 @@ pub fn switch_mihomo_node(
     node: &str,
     close_connections: bool,
 ) -> Result<String, String> {
-    if group.trim().is_empty() || node.trim().is_empty() {
-        return Err("策略组名称与目标节点名称均不能为空".into());
-    }
-    let (endpoints, pipe_hint) = discover_endpoints_and_pipe();
-    switch_mihomo_node_on_endpoints(
-        &endpoints,
-        pipe_hint.as_deref(),
-        group,
-        node,
-        close_connections,
-    )
+    crate::bettbox_win::switch_connector_node(None, group, node, close_connections)
 }
 
 /// Inspects a single YAML config file path (primarily for unit tests).

@@ -2,10 +2,10 @@
   <img src="assets/icon.png" alt="ClaudeGuard Logo" width="128" height="128" />
 </p>
 
-<h1 align="center">ClaudeGuard v4（Claude 守护器）</h1>
+<h1 align="center">ClaudeGuard-Bettbox v4（Bettbox 链式住宅落地增强版）</h1>
 
 <p align="center">
-  <strong>Windows Service 后台守护 + 原生 GPUI 桌面端 AI 网络出口门禁</strong>
+  <strong>Windows Service 后台守护 + 原生 GPUI 桌面端 AI 出口门禁 × Bettbox 5 槽位静态落地两级自愈</strong>
 </p>
 
 <p align="center">
@@ -13,14 +13,14 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/daha1216/ClaudeGuard/releases"><img src="https://img.shields.io/github/v/release/daha1216/ClaudeGuard" alt="GitHub Release" /></a>
+  <a href="https://github.com/aquafeeel/ClaudeGuard-Bettbox/releases"><img src="https://img.shields.io/github/v/release/aquafeeel/ClaudeGuard-Bettbox" alt="GitHub Release" /></a>
   <img src="https://img.shields.io/badge/Platform-Windows%2010%20%7C%2011%20(x64)-blue" alt="Windows 10/11" />
   <img src="https://img.shields.io/badge/Language-Rust-orange" alt="Rust" />
   <img src="https://img.shields.io/badge/GUI-Native%20GPUI-111317" alt="Native GPUI" />
   <img src="https://img.shields.io/badge/License-MIT%20%2F%20Apache--2.0-green" alt="License" />
 </p>
 
-> **架构演进说明**：从 **v4.0.0** 起，ClaudeGuard 从 Tauri 2 单文件升级为 **Windows Service 守护端（`claudeguard-daemon.exe`）+ 原生 Rust GPUI 桌面端（`claudeguard-gui.exe`）+ 应急命令行（`claudeguard-cli.exe`）** 三端解耦架构——**摆脱 WebView2 运行时依赖、日常使用零 UAC 弹窗**，内置 WAL 崩溃回滚账本。旧版 v3 代码（含社区 macOS 移植预览）完整保留在 [`v3`](https://github.com/daha1216/ClaudeGuard/tree/v3) 分支与 [`v3.12.5`](https://github.com/daha1216/ClaudeGuard/releases/tag/v3.12.5) 标签。
+> **增强版说明**：本仓库 Fork 自 [`daha1216/ClaudeGuard`](https://github.com/daha1216/ClaudeGuard)，在不修改 [`appshubcc/Bettbox`](https://github.com/appshubcc/Bettbox) 源码的前提下，深度集成 **Bettbox 外部控制连接器、5 槽位静态住宅链式落地可视化配置（自动回读 + DPAPI 加密 + 最高优先级防直连脚本导出）、两级链式故障自愈（严守静态落地底线）、Antigravity IDE 免强杀保活、每次启动自动网络环境自检与智能消息推送器**。主程序更新默认跟随本仓库 Releases。
 
 ---
 

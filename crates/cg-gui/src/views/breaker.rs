@@ -55,6 +55,8 @@ pub fn render_breaker_page(
     let enforce_access_path = ctrl_r.effective_toggle("br-access", cfg.enforce_access_path);
     let sweep_on_exit = ctrl_r.effective_toggle("br-sweep", cfg.sweep_on_exit);
     let lockdown_on_uncovered = ctrl_r.effective_toggle("br-lock-auto", cfg.lockdown_on_uncovered);
+    let keep_ag_alive = ctrl_r.effective_toggle("br-keep-ag", cfg.keep_antigravity_alive_on_trip);
+    let bettbox_failover = ctrl_r.effective_toggle("br-bb-failover", cfg.bettbox_auto_failover);
 
     let total_running: usize = proj.agent_statuses.iter().map(|a| a.running_count).sum();
     let total_orphans: usize = proj.agent_statuses.iter().map(|a| a.orphan_count).sum();
@@ -601,7 +603,7 @@ pub fn render_breaker_page(
                                 "自动清扫孤儿进程",
                                 "应用退出后回收无主后台进程",
                                 sweep_on_exit,
-                                false,
+                                true,
                                 ctrl.clone(),
                                 |x, v| x.sweep_on_exit = v,
                                 cx,
@@ -611,9 +613,35 @@ pub fn render_breaker_page(
                                 "无代理兜底封锁",
                                 "代理与 TUN 均失效时自动封锁",
                                 lockdown_on_uncovered,
-                                false,
+                                true,
                                 ctrl.clone(),
                                 |x, v| x.lockdown_on_uncovered = v,
+                                cx,
+                            )),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .gap(px(22.))
+                            .child(make_rule_cell(
+                                "br-keep-ag",
+                                "反重力免强杀保护",
+                                "熔断时仅防火墙断网冻结，保留编码现场",
+                                keep_ag_alive,
+                                false,
+                                ctrl.clone(),
+                                |x, v| x.keep_antigravity_alive_on_trip = v,
+                                cx,
+                            ))
+                            .child(make_rule_cell(
+                                "br-bb-failover",
+                                "Bettbox 故障自愈",
+                                "出口越界或超时自动切换合规备选节点",
+                                bettbox_failover,
+                                false,
+                                ctrl.clone(),
+                                |x, v| x.bettbox_auto_failover = v,
                                 cx,
                             )),
                     ),

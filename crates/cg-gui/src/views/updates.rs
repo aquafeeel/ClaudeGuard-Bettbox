@@ -487,6 +487,8 @@ pub fn render_updates_page(
     let ag_needs_repair =
         cfg.require_antigravity_proxy && ag_proxy.installed && !ag_proxy.is_ready_for_launch();
 
+    let upd_repo_in = ctrl_r.inputs.upd_self_repo.clone();
+    let upd_repo_dirty = ctrl_r.upd_repo_dirty;
     let cg = &updates.claudeguard;
     let cg_cur = fmt_ver(
         cg.installed_version.as_deref().or(Some(&ver)),
@@ -494,13 +496,19 @@ pub fn render_updates_page(
         concat!("v", env!("CARGO_PKG_VERSION")),
     );
     let cg_has_up = cg.phase == UpdateCheckPhase::UpdateAvailable;
-    let cg_release_url = cg_has_up.then(|| {
-        cg.release_url
-            .as_deref()
-            .filter(|u| u.starts_with("https://"))
-            .unwrap_or("https://github.com/daha1216/ClaudeGuard/releases")
-            .to_string()
-    });
+    let cg_release_url = cg_has_up
+        .then(|| {
+            cg.release_url
+                .as_deref()
+                .filter(|u| u.starts_with("https://"))
+                .map(str::to_string)
+                .or_else(|| {
+                    crate::protocol::normalize_github_repo_slug(&cg.repo)
+                        .map(|r| format!("https://github.com/{r}/releases"))
+                })
+                .unwrap_or_default()
+        })
+        .filter(|u| !u.is_empty());
     let cg_age = format_relative_secs(cg.checked_at, now);
 
     let ag = &updates.antigravity_proxy;
@@ -528,6 +536,8 @@ pub fn render_updates_page(
     let ctrl_auto = ctrl.clone();
     let ctrl_check_all = ctrl.clone();
     let ctrl_cg_dl = ctrl.clone();
+    let ctrl_repo_save = ctrl.clone();
+    let ctrl_repo_rst = ctrl.clone();
     let ctrl_ag_dl = ctrl.clone();
     let ctrl_ag_chk = ctrl.clone();
     let ctrl_ag_fix = ctrl.clone();
@@ -701,177 +711,260 @@ pub fn render_updates_page(
         .flex_1()
         .min_w(px(0.))
         .gap(px(10.))
-        // Band 1: ClaudeGuard Self + Auto Check + Global Recheck (10)
+        // Band 1: ClaudeGuard Self + Custom Fork Repo Binding + Auto Check + Global Recheck (10)
         .child(
             div().w_full().min_w(px(0.)).flex().child(
                 bento_card_bloom(p, 16.0, 12.0, choreo.tile(0, 0))
                     .flex_1()
-                    .flex_row()
-                    .items_center()
-                    .justify_between()
-                    .gap(px(12.))
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap(px(11.))
-                        .min_w(px(0.))
-                        .flex_1()
-                        .child(brand_mark(30.0, p.is_dark))
-                        .child(
-                            div()
-                                .flex()
-                                .flex_col()
-                                .min_w(px(0.))
-                                .gap(px(2.))
-                                .child(
-                                    div()
-                                        .flex()
-                                        .items_center()
-                                        .gap(px(8.))
-                                        .child(
-                                            div()
-                                                .text_size(px(13.))
-                                                .font_weight(FontWeight::SEMIBOLD)
-                                                .text_color(rgb(p.text_primary))
-                                                .child("ClaudeGuard 守护端"),
+                    .gap(px(9.))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(12.))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(11.))
+                                    .min_w(px(0.))
+                                    .flex_1()
+                                    .child(brand_mark(30.0, p.is_dark))
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_col()
+                                            .min_w(px(0.))
+                                            .gap(px(2.))
+                                            .child(
+                                                div()
+                                                    .flex()
+                                                    .items_center()
+                                                    .gap(px(8.))
+                                                    .child(
+                                                        div()
+                                                            .text_size(px(13.))
+                                                            .font_weight(FontWeight::SEMIBOLD)
+                                                            .text_color(rgb(p.text_primary))
+                                                            .child("ClaudeGuard 守护端"),
+                                                    )
+                                                    .child(
+                                                        mono_tabular(cg_cur)
+                                                            .text_size(px(11.5))
+                                                            .text_color(rgb(p.text_secondary)),
+                                                    )
+                                                    .child(tone_tag(
+                                                        cg.phase.label(),
+                                                        update_phase_tone(cg.phase),
+                                                        p,
+                                                    )),
+                                            )
+                                            .child(
+                                                mono_tabular(if cg.phase == UpdateCheckPhase::Failed {
+                                                    format!("巡检失败：{}", concise_update_error(&cg.note))
+                                                } else if !cg.note.is_empty()
+                                                    && cg.repo == crate::protocol::CUSTOM_UNBOUND_REPO_LABEL
+                                                {
+                                                    cg.note.clone()
+                                                } else {
+                                                    let repo_txt = if cg.repo.trim().is_empty() {
+                                                        crate::protocol::CUSTOM_UNBOUND_REPO_LABEL
+                                                    } else {
+                                                        cg.repo.as_str()
+                                                    };
+                                                    format!("{repo_txt} · 上次巡检：{cg_age}")
+                                                })
+                                                .truncate()
+                                                .text_size(px(11.))
+                                                .text_color(rgb(if cg.phase == UpdateCheckPhase::Failed {
+                                                    p.badge_fail.text
+                                                } else {
+                                                    p.text_muted
+                                                })),
+                                            ),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .flex_shrink_0()
+                                    .gap(px(10.))
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(7.))
+                                            .child(
+                                                div()
+                                                    .text_size(px(11.5))
+                                                    .text_color(rgb(p.text_secondary))
+                                                    .child("每 6h 自动巡检"),
+                                            )
+                                            .child(
+                                                toggle_switch(
+                                                    "upd-auto-check-sw",
+                                                    auto_upd_on,
+                                                    connected && !busy,
+                                                    p,
+                                                )
+                                                .when(connected && !busy, |sw| {
+                                                    sw.on_mouse_up(
+                                                        MouseButton::Left,
+                                                        cx.listener(move |_, _, _, cx| {
+                                                            let next = !auto_upd_on;
+                                                            ctrl_auto.update(cx, |c, cx| {
+                                                                c.save_toggle_patch(
+                                                                    "upd-auto-check-sw",
+                                                                    next,
+                                                                    move |x| x.auto_upd_check = next,
+                                                                    if next {
+                                                                        "已开启每 6h 自动巡检"
+                                                                    } else {
+                                                                        "已关闭自动巡检"
+                                                                    },
+                                                                    cx,
+                                                                );
+                                                            });
+                                                        }),
+                                                    )
+                                                }),
+                                            ),
+                                    )
+                                    .when_some(cg_release_url, |row, url| {
+                                        row.child(
+                                            icon_action_button(
+                                                "upd-cg-download",
+                                                "icons/ui/ext.svg",
+                                                "下载",
+                                                ButtonKind::Secondary,
+                                                true,
+                                                p,
+                                            )
+                                            .h(px(29.))
+                                            .px(px(10.))
+                                            .on_mouse_up(
+                                                MouseButton::Left,
+                                                cx.listener(move |_, _, _, cx| {
+                                                    let u = url.clone();
+                                                    ctrl_cg_dl.update(cx, |c, cx| {
+                                                        c.open_url_async(u, cx);
+                                                        c.set_toast(
+                                                            "已在浏览器打开 ClaudeGuard 发布页",
+                                                            true,
+                                                            cx,
+                                                        );
+                                                    });
+                                                }),
+                                            ),
                                         )
-                                        .child(
-                                            mono_tabular(cg_cur)
-                                                .text_size(px(11.5))
-                                                .text_color(rgb(p.text_secondary)),
-                                        )
-                                        .child(tone_tag(
-                                            cg.phase.label(),
-                                            update_phase_tone(cg.phase),
-                                            p,
-                                        )),
-                                )
-                                .child(
-                                    mono_tabular(if cg.phase == UpdateCheckPhase::Failed {
-                                        format!("巡检失败：{}", concise_update_error(&cg.note))
-                                    } else {
-                                        format!("daha1216/ClaudeGuard · 上次巡检：{cg_age}")
                                     })
-                                    .truncate()
+                                    .child(
+                                        spinning_action_button(
+                                            "upd-check-all-btn",
+                                            "icons/ui/refresh.svg",
+                                            if tripped {
+                                                "隔离期暂停"
+                                            } else if checking_all {
+                                                "巡检中…"
+                                            } else {
+                                                "全部巡检 (10)"
+                                            },
+                                            ButtonKind::Primary,
+                                            can_check_all,
+                                            checking_all,
+                                            p,
+                                        )
+                                        .h(px(29.))
+                                        .px(px(12.))
+                                        .when(can_check_all, |b| {
+                                            b.on_mouse_up(
+                                                MouseButton::Left,
+                                                cx.listener(move |_, _, _, cx| {
+                                                    ctrl_check_all.update(cx, |c, cx| {
+                                                        c.send_request(
+                                                            PipeRequest::CheckUpdates {
+                                                                component: None,
+                                                            },
+                                                            Some("已完成全部 10 项版本巡检"),
+                                                            cx,
+                                                        );
+                                                    });
+                                                }),
+                                            )
+                                        }),
+                                    ),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(8.))
+                            .pt(px(7.))
+                            .border_t_1()
+                            .border_color(rgb(p.card_border))
+                            .child(
+                                div()
+                                    .flex_shrink_0()
                                     .text_size(px(11.))
-                                    .text_color(rgb(if cg.phase == UpdateCheckPhase::Failed {
-                                        p.badge_fail.text
-                                    } else {
-                                        p.text_muted
-                                    })),
-                                ),
-                        ),
-                )
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .flex_shrink_0()
-                        .gap(px(10.))
-                        .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap(px(7.))
-                                .child(
-                                    div()
-                                        .text_size(px(11.5))
-                                        .text_color(rgb(p.text_secondary))
-                                        .child("每 6h 自动巡检"),
-                                )
-                                .child(
-                                    toggle_switch(
-                                        "upd-auto-check-sw",
-                                        auto_upd_on,
+                                    .text_color(rgb(p.text_secondary))
+                                    .child("Fork 更新仓库："),
+                            )
+                            .child(div().flex_1().min_w(px(0.)).child(upd_repo_in))
+                            .when(upd_repo_dirty, |row| {
+                                row.child(
+                                    action_button(
+                                        "upd-repo-reset-btn",
+                                        "撤销",
+                                        ButtonKind::Secondary,
                                         connected && !busy,
                                         p,
                                     )
-                                    .when(connected && !busy, |sw| {
-                                        sw.on_mouse_up(
+                                    .h(px(27.))
+                                    .px(px(9.))
+                                    .text_size(px(11.))
+                                    .when(connected && !busy, |b| {
+                                        b.on_mouse_up(
                                             MouseButton::Left,
                                             cx.listener(move |_, _, _, cx| {
-                                                let next = !auto_upd_on;
-                                                ctrl_auto.update(cx, |c, cx| {
-                                                    c.save_toggle_patch(
-                                                        "upd-auto-check-sw",
-                                                        next,
-                                                        move |x| x.auto_upd_check = next,
-                                                        if next {
-                                                            "已开启每 6h 自动巡检"
-                                                        } else {
-                                                            "已关闭自动巡检"
-                                                        },
-                                                        cx,
-                                                    );
+                                                ctrl_repo_rst.update(cx, |c, cx| {
+                                                    c.reset_self_update_repo_draft(cx);
                                                 });
                                             }),
                                         )
                                     }),
-                                ),
-                        )
-                        .when_some(cg_release_url, |row, url| {
-                            row.child(
-                                icon_action_button(
-                                    "upd-cg-download",
-                                    "icons/ui/ext.svg",
-                                    "下载",
-                                    ButtonKind::Secondary,
-                                    true,
+                                )
+                            })
+                            .child(
+                                action_button(
+                                    "upd-repo-save-btn",
+                                    "保存更新源",
+                                    if upd_repo_dirty {
+                                        ButtonKind::Primary
+                                    } else {
+                                        ButtonKind::Secondary
+                                    },
+                                    connected && !busy,
                                     p,
                                 )
-                                .h(px(29.))
-                                .px(px(10.))
-                                .on_mouse_up(
-                                    MouseButton::Left,
-                                    cx.listener(move |_, _, _, cx| {
-                                        let u = url.clone();
-                                        ctrl_cg_dl.update(cx, |c, cx| {
-                                            c.open_url_async(u, cx);
-                                            c.set_toast(
-                                                "已在浏览器打开 ClaudeGuard 发布页",
-                                                true,
-                                                cx,
-                                            );
-                                        });
-                                    }),
-                                ),
-                            )
-                        })
-                        .child(
-                            spinning_action_button(
-                                "upd-check-all-btn",
-                                "icons/ui/refresh.svg",
-                                if tripped {
-                                    "隔离期暂停"
-                                } else if checking_all {
-                                    "巡检中…"
-                                } else {
-                                    "全部巡检 (10)"
-                                },
-                                ButtonKind::Primary,
-                                can_check_all,
-                                checking_all,
-                                p,
-                            )
-                            .h(px(29.))
-                            .px(px(12.))
-                            .when(can_check_all, |b| {
-                                b.on_mouse_up(
-                                    MouseButton::Left,
-                                    cx.listener(move |_, _, _, cx| {
-                                        ctrl_check_all.update(cx, |c, cx| {
-                                            c.send_request(
-                                                PipeRequest::CheckUpdates { component: None },
-                                                Some("已完成全部 10 项版本巡检"),
-                                                cx,
-                                            );
-                                        });
-                                    }),
-                                )
-                            }),
-                        ),
-                ),
+                                .h(px(27.))
+                                .px(px(11.))
+                                .text_size(px(11.))
+                                .when(connected && !busy, |b| {
+                                    b.on_mouse_up(
+                                        MouseButton::Left,
+                                        cx.listener(move |_, _, _, cx| {
+                                            ctrl_repo_save.update(cx, |c, cx| {
+                                                c.save_self_update_repo_from_draft(cx);
+                                            });
+                                        }),
+                                    )
+                                }),
+                            ),
+                    ),
             ),
         )
         // Band 2: antigravity-proxy Featured Injector Module

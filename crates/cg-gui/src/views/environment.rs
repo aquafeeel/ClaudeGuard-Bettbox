@@ -10,18 +10,20 @@ use crate::assets::brand_icon_scaled;
 use crate::demo::now_unix_secs;
 use crate::motion::PageChoreo;
 use crate::protocol::{
-    AntigravityProxyStatus, PipeRequest, UpdateCheckPhase, UpdateSummary, mask_ip_str,
-    mask_ips_in_text,
+    AntigravityProxyStatus, MihomoStatus, PipeRequest, UpdateCheckPhase, UpdateSummary,
+    mask_ip_str, mask_ips_in_text,
 };
 use crate::state::{NavSection, project_antigravity_proxy_card};
 use crate::theme::{BadgeTone, ThemePalette};
-use crate::views::shared::{ag_diag_tile, page_guide_card, switch_row_gated};
+use crate::views::shared::{ag_diag_tile, labeled_field, page_guide_card, switch_row_gated};
 use crate::widgets::controls::{
     ButtonKind, action_button, bento_card_bloom, inset_box, mono_tabular, offset_pane,
-    spinning_action_button, spinning_ui_icon, status_dot, status_pill, subtab_bar, subtab_item,
-    toggle_switch, tone_tag,
+    pulse_status_dot, spinning_action_button, spinning_ui_icon, status_dot, status_pill,
+    subtab_bar, subtab_item, toggle_switch, tone_tag,
 };
-use gpui::{Context, Div, Entity, FontWeight, MouseButton, div, prelude::*, px, rgb, rgba};
+use gpui::{
+    Context, Div, Entity, FontWeight, MouseButton, SharedString, div, prelude::*, px, rgb, rgba,
+};
 
 fn mask_windows_user_path(path: &str) -> String {
     let lower = path.to_ascii_lowercase();
@@ -74,6 +76,19 @@ pub fn render_environment_page(
         .unwrap_or_default();
     let env = snap.as_ref().map(|s| s.env.clone()).unwrap_or_default();
     let env_applied = snap.as_ref().and_then(|s| s.env_applied.clone());
+    let mihomo = snap.as_ref().map(|s| s.mihomo.clone()).unwrap_or_default();
+    let bb_url_in = ctrl_r.inputs.bettbox_url.clone();
+    let bb_sec_in = ctrl_r.inputs.bettbox_secret.clone();
+    let bb_clear_sec = ctrl_r.drafts.bettbox_clear_secret;
+    let bb_dirty = ctrl_r.bettbox_dirty;
+    let is_saving_bb = ctrl_r.is_scope_busy(&ActionScope::SaveBettbox);
+    let is_saving_slot = ctrl_r.is_scope_busy(&ActionScope::SaveLandingSlot);
+    let is_switching_bb = ctrl_r.is_scope_busy(&ActionScope::SwitchBettboxNode);
+    let is_fixing_bb_proc = ctrl_r.is_scope_busy(&ActionScope::FixBettboxProc);
+    let is_exporting_bb = ctrl_r.is_scope_busy(&ActionScope::ExportBettboxOverride);
+    let bb_enabled = ctrl_r.effective_toggle("bb-enabled-sw", cfg.bettbox_enabled);
+    let bb_issue =
+        bb_enabled && (!mihomo.available || mihomo.find_process_mode.eq_ignore_ascii_case("off"));
     let require_ag_proxy =
         ctrl_r.effective_toggle("env-ag-require-proxy", cfg.require_antigravity_proxy);
     let ag_issue = ag_proxy.installed && require_ag_proxy && !ag_proxy.is_ready_for_launch();
@@ -95,6 +110,7 @@ pub fn render_environment_page(
         || cfg.leak_shield_ipv6 != shield.ipv6_blocked;
 
     let ctrl_t1 = ctrl.clone();
+    let ctrl_t_bb = ctrl.clone();
     let ctrl_t2 = ctrl.clone();
     let ctrl_t3 = ctrl.clone();
     let tabs = div().flex().items_center().child(
@@ -113,6 +129,25 @@ pub fn render_environment_page(
                     cx.listener(move |_, _, _, cx| {
                         ctrl_t1.update(cx, |c, cx| {
                             c.env_tab = EnvSubTab::Shield;
+                            cx.notify();
+                        });
+                    }),
+                ),
+            )
+            .child(
+                subtab_item(
+                    "env-tab-bettbox",
+                    "Bettbox 连接器",
+                    tab == EnvSubTab::Bettbox,
+                    (bb_issue || mihomo.script_sync_needed).then_some(p.badge_warn.dot),
+                    None,
+                    p,
+                )
+                .on_mouse_up(
+                    MouseButton::Left,
+                    cx.listener(move |_, _, _, cx| {
+                        ctrl_t_bb.update(cx, |c, cx| {
+                            c.env_tab = EnvSubTab::Bettbox;
                             cx.notify();
                         });
                     }),
@@ -772,6 +807,24 @@ pub fn render_environment_page(
                 .child(choreo.tile(1, 0).apply(shield_guide))
         }
 
+        EnvSubTab::Bettbox => render_bettbox_connector_page(
+            ctrl.clone(),
+            &cfg,
+            &mihomo,
+            bb_url_in,
+            bb_sec_in,
+            bb_clear_sec,
+            bb_dirty,
+            can_act,
+            is_saving_bb,
+            is_saving_slot,
+            is_switching_bb,
+            is_fixing_bb_proc,
+            is_exporting_bb,
+            choreo,
+            p,
+            cx,
+        ),
         EnvSubTab::Antigravity => render_antigravity_proxy_card(
             ctrl.clone(),
             AgCardCtx {
@@ -1105,6 +1158,1237 @@ pub fn render_environment_page(
         .gap(px(10.))
         .child(choreo.slot(0).apply(tabs))
         .child(offset_pane(subtab_dx, body))
+}
+
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn render_bettbox_connector_page(
+    ctrl: Entity<AppController>,
+    cfg: &crate::protocol::Config,
+    mihomo: &MihomoStatus,
+    url_in: Entity<crate::widgets::text_input::DraftTextInput>,
+    secret_in: Entity<crate::widgets::text_input::DraftTextInput>,
+    clear_secret: bool,
+    bb_dirty: bool,
+    can_act: bool,
+    is_saving: bool,
+    is_saving_slot: bool,
+    is_switching: bool,
+    is_fixing_proc: bool,
+    is_exporting: bool,
+    choreo: PageChoreo,
+    p: &'static ThemePalette,
+    cx: &mut Context<ConsoleWindowView>,
+) -> Div {
+    let ctrl_r = ctrl.read(cx);
+    let is_importing_slots = ctrl_r.is_scope_busy(&ActionScope::ImportBettboxSlots);
+    let is_self_checking = ctrl_r.startup_self_check_running;
+    let enabled = ctrl_r.effective_toggle("bb-enabled-sw", cfg.bettbox_enabled);
+    let sync_port = ctrl_r.effective_toggle("bb-sync-port", cfg.bettbox_sync_port);
+    let ensure_proc = ctrl_r.effective_toggle("bb-ensure-proc", cfg.bettbox_ensure_find_process);
+    let auto_failover = ctrl_r.effective_toggle("bb-auto-failover", cfg.bettbox_auto_failover);
+    let strict_landing =
+        ctrl_r.effective_toggle("bb-strict-landing", cfg.bettbox_strict_landing_only);
+    let keep_ag = ctrl_r.effective_toggle("bb-keep-ag", cfg.keep_antigravity_alive_on_trip);
+
+    let slot_idx = ctrl_r.drafts.landing_slot_index.min(4);
+    let slot_dirty = ctrl_r.landing_dirty;
+    let slot_enabled = ctrl_r.drafts.landing_enabled;
+    let slot_udp = ctrl_r.drafts.landing_udp;
+    let slot_clear_pwd = ctrl_r.drafts.landing_clear_password;
+    let slot_name_in = ctrl_r.inputs.landing_name.clone();
+    let slot_server_in = ctrl_r.inputs.landing_server.clone();
+    let slot_port_in = ctrl_r.inputs.landing_port.clone();
+    let slot_user_in = ctrl_r.inputs.landing_username.clone();
+    let slot_pwd_in = ctrl_r.inputs.landing_password.clone();
+
+    let proc_off = mihomo.available && mihomo.find_process_mode.eq_ignore_ascii_case("off");
+    let badge_tone = if !enabled {
+        BadgeTone::Muted
+    } else if mihomo.available && !proc_off {
+        BadgeTone::Pass
+    } else if mihomo.available && proc_off {
+        BadgeTone::Warn
+    } else {
+        BadgeTone::Fail
+    };
+    let badge_label = if !enabled {
+        "已关闭"
+    } else if mihomo.available && !proc_off {
+        "已接管"
+    } else if proc_off {
+        "待开启进程查找"
+    } else {
+        "未连接"
+    };
+
+    let endpoint_text = if mihomo.available && !mihomo.controller_url.is_empty() {
+        mihomo.controller_url.clone()
+    } else {
+        "等待本机回环握手".into()
+    };
+    let endpoint_sub = if mihomo.available {
+        format!(
+            "{} · {}",
+            if mihomo.core_name.is_empty() {
+                "Mihomo"
+            } else {
+                mihomo.core_name.as_str()
+            },
+            if mihomo.source_kind.is_empty() {
+                "自动发现"
+            } else {
+                mihomo.source_kind.as_str()
+            }
+        )
+    } else {
+        mihomo.note.clone()
+    };
+
+    let port_text = match mihomo.mixed_port {
+        Some(mp) => format!(
+            "端口 {mp}{}",
+            if mihomo.tun_enabled {
+                " · TUN 已开"
+            } else {
+                ""
+            }
+        ),
+        None if mihomo.tun_enabled => "TUN 虚拟网卡".into(),
+        None => format!("守护端口 {}", cfg.proxy_port),
+    };
+    let proc_mode_text = if !mihomo.available {
+        "待检测".into()
+    } else if mihomo.find_process_mode.is_empty() {
+        "默认".into()
+    } else if proc_off {
+        "关闭查找 (off)".into()
+    } else {
+        format!("已开启 ({})", mihomo.find_process_mode)
+    };
+
+    let ctrl_en = ctrl.clone();
+    let ctrl_fix = ctrl.clone();
+    let ctrl_exp = ctrl.clone();
+
+    let hero_card = bento_card_bloom(p, 17., 14., choreo.tile(0, 0))
+        .w_full()
+        .gap(px(10.))
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(10.))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(8.))
+                        .child(
+                            div()
+                                .text_size(px(13.))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(rgb(p.text_primary))
+                                .child("Bettbox 外部控制连接器"),
+                        )
+                        .child(status_pill(badge_label, badge_tone, p))
+                        .child(tone_tag(
+                            if is_self_checking {
+                                "环境自检中…".into()
+                            } else {
+                                format!("心跳每 {}s", cfg.clamped_interval_secs())
+                            },
+                            if is_self_checking {
+                                BadgeTone::Warn
+                            } else {
+                                BadgeTone::Pass
+                            },
+                            p,
+                        ))
+                        .when(mihomo.has_custom_secret, |r| {
+                            r.child(tone_tag("DPAPI 密钥已存", BadgeTone::Pass, p))
+                        }),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(8.))
+                        .child(
+                            spinning_action_button(
+                                "bb-self-check-btn",
+                                "icons/ui/refresh.svg",
+                                if is_self_checking {
+                                    "自检中…"
+                                } else {
+                                    "环境自检"
+                                },
+                                ButtonKind::Secondary,
+                                can_act && !is_self_checking,
+                                is_self_checking,
+                                p,
+                            )
+                            .h(px(27.))
+                            .px(px(9.5))
+                            .text_size(px(11.))
+                            .when(can_act && !is_self_checking, |b| {
+                                let ctrl_chk = ctrl.clone();
+                                b.on_mouse_up(
+                                    MouseButton::Left,
+                                    cx.listener(move |_, _, _, cx| {
+                                        ctrl_chk.update(cx, |c, cx| {
+                                            c.run_startup_network_self_check(cx);
+                                        });
+                                    }),
+                                )
+                            }),
+                        )
+                        .when(proc_off, |row| {
+                            row.child(
+                                spinning_action_button(
+                                    "bb-fix-proc-btn",
+                                    "icons/ui/refresh.svg",
+                                    if is_fixing_proc {
+                                        "开启中…"
+                                    } else {
+                                        "一键开启进程查找"
+                                    },
+                                    ButtonKind::Primary,
+                                    can_act && !is_fixing_proc,
+                                    is_fixing_proc,
+                                    p,
+                                )
+                                .h(px(27.))
+                                .px(px(10.))
+                                .text_size(px(11.))
+                                .when(
+                                    can_act && !is_fixing_proc,
+                                    |b| {
+                                        b.on_mouse_up(
+                                            MouseButton::Left,
+                                            cx.listener(move |_, _, _, cx| {
+                                                ctrl_fix.update(cx, |c, cx| {
+                                                    c.send_request(
+                                                        PipeRequest::FixBettboxProcessMode,
+                                                        Some("已将 Bettbox 进程查找开启为 strict"),
+                                                        cx,
+                                                    );
+                                                });
+                                            }),
+                                        )
+                                    },
+                                ),
+                            )
+                        })
+                        .child(
+                            spinning_action_button(
+                                "bb-export-js-btn",
+                                "icons/ui/download.svg",
+                                if is_exporting {
+                                    "生成中…"
+                                } else if mihomo.script_sync_needed {
+                                    "● 生成 AI 覆写脚本（待同步）"
+                                } else {
+                                    "生成 AI 覆写脚本"
+                                },
+                                if mihomo.script_sync_needed {
+                                    ButtonKind::Primary
+                                } else {
+                                    ButtonKind::Secondary
+                                },
+                                can_act && !is_exporting,
+                                is_exporting,
+                                p,
+                            )
+                            .h(px(27.))
+                            .px(px(10.))
+                            .text_size(px(11.))
+                            .when(can_act && !is_exporting, |b| {
+                                b.on_mouse_up(
+                                    MouseButton::Left,
+                                    cx.listener(move |_, _, _, cx| {
+                                        ctrl_exp.update(cx, |c, cx| {
+                                            c.send_request(
+                                                PipeRequest::ExportBettboxOverrideScript,
+                                                None,
+                                                cx,
+                                            );
+                                        });
+                                    }),
+                                )
+                            }),
+                        )
+                        .child(toggle_switch("bb-enabled-sw", enabled, can_act, p).when(
+                            can_act,
+                            |sw| {
+                                sw.on_mouse_up(
+                                    MouseButton::Left,
+                                    cx.listener(move |_, _, _, cx| {
+                                        let next = !enabled;
+                                        ctrl_en.update(cx, |c, cx| {
+                                            c.save_toggle_patch(
+                                                "bb-enabled-sw",
+                                                next,
+                                                move |x| x.bettbox_enabled = next,
+                                                if next {
+                                                    "已开启 Bettbox 连接器联动"
+                                                } else {
+                                                    "已暂停 Bettbox 连接器联动"
+                                                },
+                                                cx,
+                                            );
+                                        });
+                                    }),
+                                )
+                            },
+                        )),
+                ),
+        )
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .gap(px(9.))
+                .child(ag_diag_tile(
+                    "外部控制接口",
+                    endpoint_text,
+                    endpoint_sub,
+                    if mihomo.available {
+                        p.text_primary
+                    } else {
+                        p.badge_warn.text
+                    },
+                    true,
+                    p,
+                ))
+                .child(ag_diag_tile(
+                    "代理端口与模式",
+                    port_text,
+                    if sync_port {
+                        "已开启混合端口自动跟随".into()
+                    } else {
+                        "固定使用手动代理端口".into()
+                    },
+                    p.text_primary,
+                    true,
+                    p,
+                ))
+                .child(ag_diag_tile(
+                    "查找进程 (Process)",
+                    proc_mode_text,
+                    if proc_off {
+                        "关闭时进程分流与子进程审计不生效".into()
+                    } else {
+                        "可识别 Antigravity 及 MCP 子进程".into()
+                    },
+                    if proc_off {
+                        p.badge_fail.text
+                    } else {
+                        p.text_primary
+                    },
+                    false,
+                    p,
+                ))
+                .child(ag_diag_tile(
+                    "两级自愈与防漏",
+                    format!(
+                        "中转 {} · 落地 {} · 秒断 {}",
+                        mihomo.relay_failovers,
+                        mihomo.landing_failovers,
+                        mihomo.direct_leaks_closed
+                    ),
+                    if strict_landing {
+                        "已严守静态落地底线（绝不降级普通机场）".into()
+                    } else {
+                        "允许无可用落地时回退合规机场节点".into()
+                    },
+                    p.text_primary,
+                    true,
+                    p,
+                )),
+        );
+
+    // 链式落地实时拨号拓扑卡片（按真实流量方向展示：本机 -> 前置机场中转 -> 静态落地 -> 目标策略组）
+    let chain_card = mihomo.active_chain.as_ref().map(|chain| {
+        let relay_delay_txt = chain
+            .relay_delay_ms
+            .map(|d| format!("{d}ms"))
+            .unwrap_or_else(|| "待测".into());
+        let mut relay_grid = div().flex().flex_wrap().gap(px(6.));
+        for cand in chain.relay_candidates.iter().take(12) {
+            let r_name = cand.name.clone();
+            let is_cur_relay = r_name == chain.relay_node;
+            let r_delay = cand
+                .delay_ms
+                .map(|d| format!("{d}ms"))
+                .unwrap_or_else(|| "--".into());
+            let sel_grp = chain.relay_selector_group.clone();
+            let ctrl_relay = ctrl.clone();
+            relay_grid = relay_grid.child(
+                action_button(
+                    SharedString::from(format!("bb-relay-{r_name}")),
+                    format!("{r_name} · {r_delay}"),
+                    if is_cur_relay {
+                        ButtonKind::Primary
+                    } else {
+                        ButtonKind::Secondary
+                    },
+                    can_act && !is_switching,
+                    p,
+                )
+                .h(px(25.))
+                .px(px(8.5))
+                .text_size(px(10.5))
+                .when(can_act && !is_switching && !is_cur_relay, |b| {
+                    b.on_mouse_up(
+                        MouseButton::Left,
+                        cx.listener(move |_, _, _, cx| {
+                            let g = sel_grp.clone();
+                            let n = r_name.clone();
+                            ctrl_relay.update(cx, |c, cx| {
+                                c.send_request_msg(
+                                    PipeRequest::SwitchProxyNode {
+                                        group: g.clone(),
+                                        node: n.clone(),
+                                        close_connections: true,
+                                    },
+                                    Some(format!(
+                                        "已切换前置中转 [{g}] -> 「{n}」（静态落地 IP 保持不变）"
+                                    )),
+                                    cx,
+                                );
+                            });
+                        }),
+                    )
+                }),
+            );
+        }
+
+        bento_card_bloom(p, 17., 13., choreo.tile(1, 1))
+            .w_full()
+            .gap(px(9.))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(8.))
+                            .child(
+                                div()
+                                    .text_size(px(12.5))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(rgb(p.text_primary))
+                                    .child(format!("实时链式拨号拓扑 · 槽位 {}", chain.slot)),
+                            )
+                            .child(tone_tag("换中转保静态 IP", BadgeTone::Pass, p)),
+                    )
+                    .child(
+                        mono_tabular(format!(
+                            "本机 → {} ({relay_delay_txt}) → {} (静态落地) → {}",
+                            chain.relay_node, chain.landing_node, mihomo.active_group
+                        ))
+                        .text_size(px(11.))
+                        .text_color(rgb(p.text_secondary)),
+                    ),
+            )
+            .when(!chain.relay_candidates.is_empty(), |card| {
+                card.child(
+                    div()
+                        .text_size(px(10.5))
+                        .text_color(rgb(p.text_muted))
+                        .child(format!(
+                            "前置中转快捷切流（操作 {}，不改变最终静态住宅 IP）：",
+                            chain.relay_selector_group
+                        )),
+                )
+                .child(relay_grid)
+            })
+    });
+
+    // 5 槽位链式落地节点（A~E）可视化配置卡片（无需手动编辑 JS）
+    let slot_codes = ["A", "B", "C", "D", "E"];
+    let active_slot_code = slot_codes[slot_idx];
+    let cur_slot_pub = mihomo.landing_slots.get(slot_idx);
+    let cur_has_pwd = cur_slot_pub.is_some_and(|s| s.has_password);
+    let configured_count = mihomo
+        .landing_slots
+        .iter()
+        .filter(|s| s.is_active_configured())
+        .count();
+
+    let mut slot_tabs = div().flex().items_center().gap(px(6.));
+    for (i, code) in slot_codes.iter().enumerate() {
+        let sp = mihomo.landing_slots.get(i);
+        let is_active_cfg = sp.is_some_and(|s| s.is_active_configured());
+        let is_selected = i == slot_idx;
+        let tab_label = match sp {
+            Some(s) if is_active_cfg => format!("● 槽位 {code} · {}", s.name),
+            _ => format!("槽位 {code}"),
+        };
+        let ctrl_pick = ctrl.clone();
+        slot_tabs = slot_tabs.child(
+            action_button(
+                SharedString::from(format!("bb-slot-tab-{code}")),
+                tab_label,
+                if is_selected {
+                    ButtonKind::Primary
+                } else {
+                    ButtonKind::Secondary
+                },
+                true,
+                p,
+            )
+            .h(px(26.))
+            .px(px(9.))
+            .text_size(px(11.))
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(move |_, _, _, cx| {
+                    ctrl_pick.update(cx, |c, cx| c.select_landing_slot(i, cx));
+                }),
+            ),
+        );
+    }
+
+    let ctrl_sl_en = ctrl.clone();
+    let ctrl_sl_udp = ctrl.clone();
+    let ctrl_sl_clr = ctrl.clone();
+    let ctrl_sl_rst = ctrl.clone();
+    let ctrl_sl_save = ctrl.clone();
+    let ctrl_sl_exp = ctrl.clone();
+
+    let landing_slots_card = bento_card_bloom(p, 17., 14., choreo.tile(1, 0))
+        .w_full()
+        .gap(px(10.))
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(8.))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(8.))
+                        .child(
+                            div()
+                                .text_size(px(12.5))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(rgb(p.text_primary))
+                                .child("链式落地节点配置（5 槽位可视化 · 告别手改 JS）"),
+                        )
+                        .child(tone_tag(
+                            if configured_count > 0 {
+                                format!("已启用 {configured_count}/5")
+                            } else {
+                                "待填写落地".into()
+                            },
+                            if configured_count > 0 {
+                                BadgeTone::Pass
+                            } else {
+                                BadgeTone::Warn
+                            },
+                            p,
+                        ))
+                        .when(slot_dirty, |r| r.child(tone_tag("未保存", BadgeTone::Warn, p))),
+                )
+                .child(
+                    mono_tabular(format!("独占中转池：链式落地{active_slot_code}"))
+                        .text_size(px(10.5))
+                        .text_color(rgb(p.text_muted)),
+                ),
+        )
+        .child(slot_tabs)
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .gap(px(9.))
+                .child(div().w(gpui::relative(0.30)).child(labeled_field(
+                    "落地节点展示名称",
+                    slot_name_in,
+                    p,
+                )))
+                .child(div().flex_1().child(labeled_field(
+                    "落地服务器 IP / 域名",
+                    slot_server_in,
+                    p,
+                )))
+                .child(div().w(px(130.)).child(labeled_field(
+                    "SOCKS5 端口",
+                    slot_port_in,
+                    p,
+                ))),
+        )
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .gap(px(9.))
+                .child(div().flex_1().child(labeled_field(
+                    "用户名 (Username)",
+                    slot_user_in,
+                    p,
+                )))
+                .child(div().flex_1().child(labeled_field(
+                    if cur_has_pwd {
+                        "密码（已 DPAPI 加密保存，留空保留原密码）"
+                    } else {
+                        "密码 (Password · DPAPI 本机加密)"
+                    },
+                    slot_pwd_in,
+                    p,
+                ))),
+        )
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .gap(px(16.))
+                .child(div().flex_1().child(switch_row_gated(
+                    "bb-slot-enabled-sw",
+                    "启用此落地槽位",
+                    "未启用的槽位不会生成进 Bettbox 策略组",
+                    slot_enabled,
+                    can_act,
+                    p,
+                    cx.listener(move |_, _, _, cx| {
+                        ctrl_sl_en.update(cx, |c, cx| {
+                            c.drafts.landing_enabled = !c.drafts.landing_enabled;
+                            c.landing_dirty = true;
+                            cx.notify();
+                        });
+                    }),
+                )))
+                .child(div().flex_1().child(switch_row_gated(
+                    "bb-slot-udp-sw",
+                    "承载 UDP 流量 (udp: true)",
+                    "关闭后该条落地仅转发 TCP 连接",
+                    slot_udp,
+                    can_act,
+                    p,
+                    cx.listener(move |_, _, _, cx| {
+                        ctrl_sl_udp.update(cx, |c, cx| {
+                            c.drafts.landing_udp = !c.drafts.landing_udp;
+                            c.landing_dirty = true;
+                            cx.notify();
+                        });
+                    }),
+                )))
+                .child(div().flex_1().child(switch_row_gated(
+                    "bb-slot-clr-pwd-sw",
+                    "保存时清除已存密码",
+                    "切换为无密 SOCKS5 落地时开启",
+                    slot_clear_pwd,
+                    can_act,
+                    p,
+                    cx.listener(move |_, _, _, cx| {
+                        ctrl_sl_clr.update(cx, |c, cx| {
+                            c.drafts.landing_clear_password = !c.drafts.landing_clear_password;
+                            c.landing_dirty = true;
+                            cx.notify();
+                        });
+                    }),
+                ))),
+        )
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .pt(px(8.))
+                .border_t_1()
+                .border_color(rgb(p.card_border))
+                .gap(px(8.))
+                .child(
+                    div()
+                        .text_size(px(10.5))
+                        .text_color(rgb(p.text_muted))
+                        .child(if configured_count == 0 {
+                            "若 Bettbox 已有 5 槽位脚本可点「从 Bettbox 读取」；新用户填完后点「生成并同步 Bettbox 脚本」"
+                        } else {
+                            "保存修改后点「生成并同步 Bettbox 脚本」导出覆写；在 Bettbox 改过脚本可点「从 Bettbox 读取」同步"
+                        }),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(7.))
+                        .child(
+                            spinning_action_button(
+                                "bb-slot-import-btn",
+                                "icons/ui/refresh.svg",
+                                if is_importing_slots {
+                                    "读取中…"
+                                } else {
+                                    "从 Bettbox 读取"
+                                },
+                                ButtonKind::Secondary,
+                                can_act && !is_importing_slots,
+                                is_importing_slots,
+                                p,
+                            )
+                            .h(px(27.))
+                            .px(px(10.))
+                            .text_size(px(11.))
+                            .when(can_act && !is_importing_slots, |b| {
+                                let ctrl_imp = ctrl.clone();
+                                b.on_mouse_up(
+                                    MouseButton::Left,
+                                    cx.listener(move |_, _, _, cx| {
+                                        ctrl_imp.update(cx, |c, cx| {
+                                            c.import_bettbox_landing_slots(cx);
+                                        });
+                                    }),
+                                )
+                            }),
+                        )
+                        .when(slot_dirty, |row| {
+                            row.child(
+                                action_button(
+                                    "bb-slot-reset-btn",
+                                    "撤销",
+                                    ButtonKind::Secondary,
+                                    can_act,
+                                    p,
+                                )
+                                .h(px(27.))
+                                .px(px(10.))
+                                .text_size(px(11.))
+                                .when(can_act, |b| {
+                                    b.on_mouse_up(
+                                        MouseButton::Left,
+                                        cx.listener(move |_, _, _, cx| {
+                                            ctrl_sl_rst
+                                                .update(cx, |c, cx| c.reset_landing_slot_drafts(cx));
+                                        }),
+                                    )
+                                }),
+                            )
+                        })
+                        .child(
+                            spinning_action_button(
+                                "bb-slot-save-btn",
+                                "icons/ui/refresh.svg",
+                                if is_saving_slot {
+                                    "保存中…".to_string()
+                                } else {
+                                    format!("保存槽位 {active_slot_code}")
+                                },
+                                if mihomo.script_sync_needed && !slot_dirty {
+                                    ButtonKind::Secondary
+                                } else {
+                                    ButtonKind::Primary
+                                },
+                                can_act && !is_saving_slot,
+                                is_saving_slot,
+                                p,
+                            )
+                            .h(px(27.))
+                            .px(px(11.))
+                            .text_size(px(11.))
+                            .when(can_act && !is_saving_slot, |b| {
+                                b.on_mouse_up(
+                                    MouseButton::Left,
+                                    cx.listener(move |_, _, _, cx| {
+                                        ctrl_sl_save.update(cx, |c, cx| {
+                                            c.save_landing_slot_from_drafts(cx);
+                                        });
+                                    }),
+                                )
+                            }),
+                        )
+                        .child(
+                            spinning_action_button(
+                                "bb-slot-export-btn",
+                                "icons/ui/download.svg",
+                                if is_exporting {
+                                    "同步中…"
+                                } else if mihomo.script_sync_needed {
+                                    "● 生成并同步 Bettbox 脚本"
+                                } else {
+                                    "生成并同步 Bettbox 脚本"
+                                },
+                                if mihomo.script_sync_needed {
+                                    ButtonKind::Primary
+                                } else {
+                                    ButtonKind::Secondary
+                                },
+                                can_act && !is_exporting,
+                                is_exporting,
+                                p,
+                            )
+                            .h(px(27.))
+                            .px(px(11.))
+                            .text_size(px(11.))
+                            .when(can_act && !is_exporting, |b| {
+                                b.on_mouse_up(
+                                    MouseButton::Left,
+                                    cx.listener(move |_, _, _, cx| {
+                                        ctrl_sl_exp.update(cx, |c, cx| {
+                                            c.send_request(
+                                                PipeRequest::ExportBettboxOverrideScript,
+                                                None,
+                                                cx,
+                                            );
+                                        });
+                                    }),
+                                )
+                            }),
+                        ),
+                ),
+        )
+        .when(mihomo.script_sync_needed, |card| {
+            let sync_reason = if mihomo.script_sync_reason.trim().is_empty() {
+                "检测到新版防直连规则模板或落地槽位变更，请点击上方高亮的「● 生成并同步 Bettbox 脚本」完成同步。"
+                    .to_string()
+            } else {
+                mihomo.script_sync_reason.clone()
+            };
+            card.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.5))
+                    .px(px(11.))
+                    .py(px(8.))
+                    .rounded(px(9.5))
+                    .bg(rgba(p.badge_warn.bg))
+                    .border_1()
+                    .border_color(rgba(p.hero_disarmed.border))
+                    .child(pulse_status_dot(
+                        "bb-slot-sync-banner-dot",
+                        p.badge_warn.dot,
+                        6.5,
+                        true,
+                    ))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.))
+                            .text_size(px(11.5))
+                            .line_height(px(16.))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(rgb(p.badge_warn.text))
+                            .child(sync_reason),
+                    ),
+            )
+        });
+
+    // 策略组与候选节点快捷切流卡片
+    let nodes_card = if mihomo.available && !mihomo.candidates.is_empty() {
+        let mut group_pills = div().flex().flex_wrap().items_center().gap(px(6.));
+        for grp in mihomo.groups.iter().take(12) {
+            let grp_name = grp.clone();
+            let is_active_grp = grp == &mihomo.active_group;
+            let ctrl_grp = ctrl.clone();
+            group_pills = group_pills.child(
+                action_button(
+                    SharedString::from(format!("bb-grp-{grp_name}")),
+                    grp_name.clone(),
+                    if is_active_grp {
+                        ButtonKind::Primary
+                    } else {
+                        ButtonKind::Ghost
+                    },
+                    can_act,
+                    p,
+                )
+                .h(px(24.))
+                .px(px(8.))
+                .text_size(px(10.5))
+                .when(can_act && !is_active_grp, |b| {
+                    b.on_mouse_up(
+                        MouseButton::Left,
+                        cx.listener(move |_, _, _, cx| {
+                            let target_grp = grp_name.clone();
+                            ctrl_grp.update(cx, |c, cx| {
+                                c.save_config_patch(
+                                    move |x| x.bettbox_preferred_group = target_grp.clone(),
+                                    "已切换绑定的 Bettbox 策略组",
+                                    cx,
+                                );
+                            });
+                        }),
+                    )
+                }),
+            );
+        }
+
+        let mut node_grid = div().flex().flex_wrap().gap(px(7.));
+        for cand in mihomo.candidates.iter().take(16) {
+            let node_name = cand.name.clone();
+            let is_cur = node_name == mihomo.active_node;
+            let delay_str = cand
+                .delay_ms
+                .map(|d| format!("{d}ms"))
+                .unwrap_or_else(|| "--".into());
+            let label = format!("{node_name} · {delay_str}");
+            let active_grp = mihomo.active_group.clone();
+            let ctrl_sw = ctrl.clone();
+            node_grid = node_grid.child(
+                action_button(
+                    SharedString::from(format!("bb-node-{node_name}")),
+                    label,
+                    if is_cur {
+                        ButtonKind::Primary
+                    } else {
+                        ButtonKind::Secondary
+                    },
+                    can_act && !is_switching,
+                    p,
+                )
+                .h(px(26.))
+                .px(px(9.))
+                .text_size(px(11.))
+                .when(can_act && !is_switching && !is_cur, |b| {
+                    b.on_mouse_up(
+                        MouseButton::Left,
+                        cx.listener(move |_, _, _, cx| {
+                            let g = active_grp.clone();
+                            let n = node_name.clone();
+                            ctrl_sw.update(cx, |c, cx| {
+                                c.send_request_msg(
+                                    PipeRequest::SwitchProxyNode {
+                                        group: g.clone(),
+                                        node: n.clone(),
+                                        close_connections: true,
+                                    },
+                                    Some(format!("已切换 [{g}] 至「{n}」并触发安全复检")),
+                                    cx,
+                                );
+                            });
+                        }),
+                    )
+                }),
+            );
+        }
+
+        Some(
+            bento_card_bloom(p, 17., 13., choreo.tile(2, 0))
+                .w_full()
+                .gap(px(9.))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(8.))
+                        .child(
+                            div()
+                                .text_size(px(12.5))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(rgb(p.text_primary))
+                                .child(format!("当前策略组 [{}] · 快捷切流", mihomo.active_group)),
+                        )
+                        .child(group_pills),
+                )
+                .child(node_grid),
+        )
+    } else {
+        None
+    };
+
+    // 外部控制地址与控制密码表单卡片（置顶紧随总览卡片，方便首次接入时立即填写密码）
+    let ctrl_clr = ctrl.clone();
+    let ctrl_rst = ctrl.clone();
+    let ctrl_save = ctrl.clone();
+    let cred_card = bento_card_bloom(p, 17., 13., choreo.tile(0, 1))
+        .w_full()
+        .gap(px(9.))
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(8.))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(8.))
+                        .child(
+                            div()
+                                .text_size(px(12.5))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(rgb(p.text_primary))
+                                .child("外部控制端口与控制密码"),
+                        )
+                        .when(bb_dirty, |r| {
+                            r.child(tone_tag("未保存", BadgeTone::Warn, p))
+                        }),
+                )
+                .child(
+                    div()
+                        .text_size(px(10.5))
+                        .text_color(rgb(p.text_muted))
+                        .child("对应 Bettbox「设置 -> 常规 -> 外部控制 / 控制密码」"),
+                ),
+        )
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .gap(px(10.))
+                .child(div().flex_1().child(labeled_field(
+                    "外部控制端口 / 地址（留空自动发现）",
+                    url_in,
+                    p,
+                )))
+                .child(div().flex_1().child(labeled_field(
+                    "控制密码 Secret（DPAPI 本机加密）",
+                    secret_in,
+                    p,
+                ))),
+        )
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(12.))
+                .pt(px(6.))
+                .border_t_1()
+                .border_color(rgb(p.card_border))
+                .child(div().flex_1().child(switch_row_gated(
+                    "bb-clr-sec",
+                    "保存时清除已保存的控制密码",
+                    "当 Bettbox 清空了控制密码时勾选",
+                    clear_secret,
+                    can_act,
+                    p,
+                    cx.listener(move |_, _, _, cx| {
+                        ctrl_clr.update(cx, |c, cx| {
+                            c.drafts.bettbox_clear_secret = !c.drafts.bettbox_clear_secret;
+                            c.bettbox_dirty = true;
+                            cx.notify();
+                        });
+                    }),
+                )))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(8.))
+                        .when(bb_dirty, |row| {
+                            row.child(
+                                action_button(
+                                    "bb-reset-btn",
+                                    "撤销",
+                                    ButtonKind::Secondary,
+                                    can_act,
+                                    p,
+                                )
+                                .h(px(27.))
+                                .px(px(10.))
+                                .text_size(px(11.))
+                                .when(can_act, |b| {
+                                    b.on_mouse_up(
+                                        MouseButton::Left,
+                                        cx.listener(move |_, _, _, cx| {
+                                            ctrl_rst.update(cx, |c, cx| c.reset_bettbox_drafts(cx));
+                                        }),
+                                    )
+                                }),
+                            )
+                        })
+                        .child(
+                            spinning_action_button(
+                                "bb-save-btn",
+                                "icons/ui/refresh.svg",
+                                if is_saving {
+                                    "加密保存中…"
+                                } else {
+                                    "保存连接器配置"
+                                },
+                                ButtonKind::Primary,
+                                can_act && !is_saving,
+                                is_saving,
+                                p,
+                            )
+                            .h(px(27.))
+                            .px(px(12.))
+                            .text_size(px(11.))
+                            .when(can_act && !is_saving, |b| {
+                                b.on_mouse_up(
+                                    MouseButton::Left,
+                                    cx.listener(move |_, _, _, cx| {
+                                        ctrl_save
+                                            .update(cx, |c, cx| c.save_bettbox_from_drafts(cx));
+                                    }),
+                                )
+                            }),
+                        ),
+                ),
+        );
+
+    // 自动化守护开关卡片（全宽两列栅格排布，减少纵向滚动）
+    let ctrl_s1 = ctrl.clone();
+    let ctrl_s2 = ctrl.clone();
+    let ctrl_s3 = ctrl.clone();
+    let ctrl_s_strict = ctrl.clone();
+    let ctrl_s4 = ctrl.clone();
+    let switches_card = bento_card_bloom(p, 17., 13., choreo.tile(2, 1))
+        .w_full()
+        .gap(px(8.))
+        .child(
+            div()
+                .text_size(px(12.5))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(rgb(p.text_primary))
+                .pb(px(2.))
+                .child("自动化自愈与防误杀策略"),
+        )
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .w_full()
+                .gap(px(18.))
+                .child(div().flex_1().child(switch_row_gated(
+                    "bb-sync-port",
+                    "自动跟随 Bettbox 混合端口",
+                    "Bettbox 端口变更时自动更新探测通道",
+                    sync_port,
+                    can_act,
+                    p,
+                    cx.listener(move |_, _, _, cx| {
+                        let next = !sync_port;
+                        ctrl_s1.update(cx, |c, cx| {
+                            c.save_toggle_patch(
+                                "bb-sync-port",
+                                next,
+                                move |x| x.bettbox_sync_port = next,
+                                "端口自动同步策略已更新",
+                                cx,
+                            );
+                        });
+                    }),
+                )))
+                .child(div().flex_1().child(switch_row_gated(
+                    "bb-ensure-proc",
+                    "自动修复 Bettbox 进程查找",
+                    "检测到关闭查找 (off) 时自动开启 strict",
+                    ensure_proc,
+                    can_act,
+                    p,
+                    cx.listener(move |_, _, _, cx| {
+                        let next = !ensure_proc;
+                        ctrl_s2.update(cx, |c, cx| {
+                            c.save_toggle_patch(
+                                "bb-ensure-proc",
+                                next,
+                                move |x| x.bettbox_ensure_find_process = next,
+                                "进程查找自检修复策略已更新",
+                                cx,
+                            );
+                        });
+                    }),
+                ))),
+        )
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .w_full()
+                .gap(px(18.))
+                .child(div().flex_1().child(switch_row_gated(
+                    "bb-auto-failover",
+                    "链式两级自动故障自愈",
+                    "一级换前置中转保静态 IP，二级切备用静态落地",
+                    auto_failover,
+                    can_act,
+                    p,
+                    cx.listener(move |_, _, _, cx| {
+                        let next = !auto_failover;
+                        ctrl_s3.update(cx, |c, cx| {
+                            c.save_toggle_patch(
+                                "bb-auto-failover",
+                                next,
+                                move |x| x.bettbox_auto_failover = next,
+                                "Bettbox 两级自动切流自愈已更新",
+                                cx,
+                            );
+                        });
+                    }),
+                )))
+                .child(div().flex_1().child(switch_row_gated(
+                    "bb-strict-landing",
+                    "严守静态落地底线（防降级）",
+                    "全部静态落地失效时保持防火墙隔离，绝不回退普通机场节点",
+                    strict_landing,
+                    can_act,
+                    p,
+                    cx.listener(move |_, _, _, cx| {
+                        let next = !strict_landing;
+                        ctrl_s_strict.update(cx, |c, cx| {
+                            c.save_toggle_patch(
+                                "bb-strict-landing",
+                                next,
+                                move |x| x.bettbox_strict_landing_only = next,
+                                if next {
+                                    "已开启严守静态落地底线（绝不降级普通机场）"
+                                } else {
+                                    "已允许所有落地失效时回退合规机场节点"
+                                },
+                                cx,
+                            );
+                        });
+                    }),
+                ))),
+        )
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .w_full()
+                .gap(px(18.))
+                .child(div().flex_1().child(switch_row_gated(
+                    "bb-keep-ag",
+                    "Antigravity 熔断免强杀保护",
+                    "仅用系统防火墙断网冻结，保住编码与终端会话",
+                    keep_ag,
+                    can_act,
+                    p,
+                    cx.listener(move |_, _, _, cx| {
+                        let next = !keep_ag;
+                        ctrl_s4.update(cx, |c, cx| {
+                            c.save_toggle_patch(
+                                "bb-keep-ag",
+                                next,
+                                move |x| x.keep_antigravity_alive_on_trip = next,
+                                "反重力免强杀保护策略已更新",
+                                cx,
+                            );
+                        });
+                    }),
+                )))
+                .child(div().flex_1()),
+        );
+
+    let mut page = div()
+        .flex()
+        .flex_col()
+        .w_full()
+        .gap(px(10.))
+        .child(hero_card)
+        .child(cred_card)
+        .child(landing_slots_card);
+    if let Some(cc) = chain_card {
+        page = page.child(cc);
+    }
+    if let Some(nc) = nodes_card {
+        page = page.child(nc);
+    }
+    page.child(switches_card)
 }
 
 struct AgCardCtx<'a> {

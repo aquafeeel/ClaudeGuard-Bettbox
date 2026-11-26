@@ -12,6 +12,7 @@
 
 pub mod access_win;
 pub mod antigravity_proxy_win;
+pub mod bettbox_win;
 #[cfg(windows)]
 pub(crate) mod com;
 pub mod crypto_win;
@@ -146,13 +147,7 @@ impl PlatformDriver for WindowsPlatformDriver {
             ag_capsule: process_win::installed_ag_capsule_version(),
         };
         update_check::check_all_updates_full(
-            route,
-            cg_version,
-            ag_proxy,
-            &local,
-            component,
-            prev,
-            now_secs,
+            route, cg_version, ag_proxy, &local, component, prev, now_secs,
         )
     }
 

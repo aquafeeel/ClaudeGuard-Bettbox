@@ -366,16 +366,14 @@ fn demo_updates(now: u64, scenario: DemoScenario) -> UpdateSummary {
     let claudeguard = ComponentUpdateStatus {
         id: "claudeguard".into(),
         name: "ClaudeGuard 主程序".into(),
-        repo: "daha1216/ClaudeGuard".into(),
+        repo: crate::protocol::CUSTOM_UNBOUND_REPO_LABEL.into(),
         phase: UpdateCheckPhase::UpToDate,
         installed_version: Some(pkg_ver.into()),
         latest_version: Some(pkg_ver.into()),
-        release_url: Some(format!(
-            "https://github.com/daha1216/ClaudeGuard/releases/tag/v{pkg_ver}"
-        )),
+        release_url: None,
         asset_url: None,
         checked_at: Some(now.saturating_sub(18)),
-        note: format!("当前 v{pkg_ver} 已是最新正式版本（官方签名校验已启用）"),
+        note: format!("当前 v{pkg_ver} 为独立定制版（可在更新页绑定你自己的 GitHub Fork 仓库）"),
     };
     let antigravity_proxy = match scenario {
         DemoScenario::Trip => ComponentUpdateStatus {
@@ -954,40 +952,137 @@ pub fn build_demo_snapshot(scenario: DemoScenario) -> GuardSnapshot {
             available: true,
             controller_url: "http://127.0.0.1:9090".into(),
             core_name: "Mihomo v1.19.12".into(),
-            active_group: "Proxy".into(),
-            active_node: if scenario == DemoScenario::Trip {
-                "HK-BGP-02".into()
-            } else {
-                "US-LAX-ISP-01".into()
-            },
+            active_group: "AI".into(),
+            active_node: "美国住宅-A".into(),
             active_delay_ms: Some(if scenario == DemoScenario::Trip {
-                188
+                0
             } else {
-                58
+                128
             }),
             candidates: vec![
                 crate::protocol::MihomoNodeInfo {
-                    name: "US-LAX-ISP-01".into(),
-                    delay_ms: Some(58),
+                    name: "美国住宅-A".into(),
+                    delay_ms: Some(128),
                 },
                 crate::protocol::MihomoNodeInfo {
-                    name: "US-SJC-02".into(),
-                    delay_ms: Some(64),
+                    name: "美国住宅-B".into(),
+                    delay_ms: Some(146),
                 },
                 crate::protocol::MihomoNodeInfo {
-                    name: "SG-01".into(),
-                    delay_ms: Some(42),
+                    name: "美国".into(),
+                    delay_ms: Some(152),
                 },
                 crate::protocol::MihomoNodeInfo {
-                    name: "JP-NRT-03".into(),
-                    delay_ms: Some(71),
+                    name: "新加坡".into(),
+                    delay_ms: Some(48),
                 },
             ],
-            note: if scenario == DemoScenario::Trip {
-                "Mihomo v1.19.12 · 组 [Proxy] 当前节点：HK-BGP-02（188ms）".into()
+            groups: vec!["AI".into(), "默认代理".into(), "手动选择".into()],
+            mixed_port: Some(7890),
+            tun_enabled: false,
+            find_process_mode: if scenario == DemoScenario::Trip {
+                "off".into()
             } else {
-                "Mihomo v1.19.12 · 组 [Proxy] 当前节点：US-LAX-ISP-01（58ms）".into()
+                "strict".into()
             },
+            source_kind: "Bettbox 自动发现".into(),
+            has_custom_secret: true,
+            direct_leaks_closed: if scenario == DemoScenario::Trip { 2 } else { 0 },
+            auto_failovers: 3,
+            relay_failovers: 2,
+            landing_failovers: 1,
+            landing_slots: vec![
+                crate::protocol::LandingSlotPublic {
+                    slot: "A".into(),
+                    group: "链式落地A".into(),
+                    name: "美国住宅-A".into(),
+                    enabled: true,
+                    server: "198.51.100.11".into(),
+                    port: 443,
+                    username: "demo_user_a".into(),
+                    has_password: true,
+                    udp: true,
+                },
+                crate::protocol::LandingSlotPublic {
+                    slot: "B".into(),
+                    group: "链式落地B".into(),
+                    name: "美国住宅-B".into(),
+                    enabled: true,
+                    server: "203.0.113.22".into(),
+                    port: 9868,
+                    username: "demo_user_b".into(),
+                    has_password: true,
+                    udp: true,
+                },
+                crate::protocol::LandingSlotPublic {
+                    slot: "C".into(),
+                    group: "链式落地C".into(),
+                    name: "落地C".into(),
+                    enabled: false,
+                    server: String::new(),
+                    port: 443,
+                    username: String::new(),
+                    has_password: false,
+                    udp: true,
+                },
+                crate::protocol::LandingSlotPublic {
+                    slot: "D".into(),
+                    group: "链式落地D".into(),
+                    name: "落地D".into(),
+                    enabled: false,
+                    server: String::new(),
+                    port: 443,
+                    username: String::new(),
+                    has_password: false,
+                    udp: true,
+                },
+                crate::protocol::LandingSlotPublic {
+                    slot: "E".into(),
+                    group: "链式落地E".into(),
+                    name: "落地E".into(),
+                    enabled: false,
+                    server: String::new(),
+                    port: 443,
+                    username: String::new(),
+                    has_password: false,
+                    udp: true,
+                },
+            ],
+            active_chain: Some(crate::protocol::LandingChainTopology {
+                slot: "A".into(),
+                landing_node: "美国住宅-A".into(),
+                chain_group: "链式落地A".into(),
+                region_slot_group: "美国-A".into(),
+                relay_selector_group: "美国-A".into(),
+                relay_node: "🇭🇰 专线中转-01".into(),
+                relay_delay_ms: Some(38),
+                relay_candidates: vec![
+                    crate::protocol::MihomoNodeInfo {
+                        name: "🇭🇰 专线中转-01".into(),
+                        delay_ms: Some(38),
+                    },
+                    crate::protocol::MihomoNodeInfo {
+                        name: "🇯🇵 东京中转-02".into(),
+                        delay_ms: Some(54),
+                    },
+                    crate::protocol::MihomoNodeInfo {
+                        name: "🇸🇬 狮城中转-03".into(),
+                        delay_ms: Some(46),
+                    },
+                    crate::protocol::MihomoNodeInfo {
+                        name: "🇺🇸 圣何塞中转-04".into(),
+                        delay_ms: Some(132),
+                    },
+                ],
+            }),
+            script_sync_needed: scenario == DemoScenario::Trip,
+            script_sync_reason: if scenario == DemoScenario::Trip {
+                "检测到新版防直连规则模板（v2026112601），建议重新点击「生成并同步 Bettbox 脚本」升级"
+                    .into()
+            } else {
+                String::new()
+            },
+            note: "Mihomo v1.19.12 · 组 [AI] 链式落地：美国住宅-A ⇄ 🇭🇰 专线中转-01（38ms）".into(),
         },
     }
 }

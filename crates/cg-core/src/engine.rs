@@ -444,7 +444,7 @@ pub enum EffectCommand {
     },
     ClearDisarmMarker,
     PersistConfig {
-        config: Config,
+        config: Box<Config>,
         target_cfg_rev: u64,
     },
     CommitWal {
@@ -2481,7 +2481,7 @@ fn handle_save_config(
         cmds,
     );
     cmds.push(EffectCommand::PersistConfig {
-        config: next,
+        config: Box::new(next),
         target_cfg_rev: state.cfg_rev.saturating_add(1),
     });
 }
@@ -2852,7 +2852,7 @@ fn handle_antigravity_proxy_updated(
         if status.version_changed_from.is_some() {
             state.cfg_rev = state.cfg_rev.saturating_add(1);
             cmds.push(EffectCommand::PersistConfig {
-                config: state.config.clone(),
+                config: Box::new(state.config.clone()),
                 target_cfg_rev: state.cfg_rev,
             });
             cmds.push(EffectCommand::Notify {
@@ -3568,7 +3568,7 @@ mod tests {
             101,
         );
         let persisted = cmds.into_iter().find_map(|c| match c {
-            EffectCommand::PersistConfig { config, .. } => Some(config),
+            EffectCommand::PersistConfig { config, .. } => Some(*config),
             _ => None,
         });
         let persisted = persisted.expect("PersistConfig emitted");
@@ -3940,7 +3940,7 @@ mod tests {
         let new_cfg = save_cmds
             .into_iter()
             .find_map(|c| match c {
-                EffectCommand::PersistConfig { config, .. } => Some(config),
+                EffectCommand::PersistConfig { config, .. } => Some(*config),
                 _ => None,
             })
             .expect("PersistConfig");

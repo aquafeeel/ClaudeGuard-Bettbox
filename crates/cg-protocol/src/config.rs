@@ -36,6 +36,12 @@ fn default_targets() -> Vec<Target> {
     default_builtin_targets(&[], &[])
 }
 
+fn default_self_update_repo() -> String {
+    option_env!("CG_SELF_UPDATE_REPO")
+        .and_then(crate::model::normalize_github_repo_slug)
+        .unwrap_or_else(|| crate::model::DEFAULT_FORK_SELF_UPDATE_REPO.to_string())
+}
+
 /// Desktop and webhook notification preferences (`CONTRACT-v3.10.md` D5 / R14).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NotifyPrefs {
@@ -171,6 +177,28 @@ pub struct Config {
     #[serde(default)]
     pub last_seen_antigravity_version: Option<String>,
 
+    // ---- Bettbox / Mihomo connector & Antigravity trip protection ----
+    #[serde(default = "default_true")]
+    pub bettbox_enabled: bool,
+    #[serde(default = "default_true")]
+    pub bettbox_sync_port: bool,
+    #[serde(default = "default_true")]
+    pub bettbox_ensure_find_process: bool,
+    #[serde(default = "default_true")]
+    pub bettbox_auto_failover: bool,
+    /// When `true` (default), secondary failover strictly stays within configured landing nodes
+    /// and never falls back to shared airport nodes if all landing nodes fail.
+    #[serde(default = "default_true")]
+    pub bettbox_strict_landing_only: bool,
+    #[serde(default)]
+    pub bettbox_preferred_group: String,
+    #[serde(default = "default_true")]
+    pub keep_antigravity_alive_on_trip: bool,
+    /// Optional custom GitHub `<owner>/<repo>` for self-update checks in forked builds.
+    /// Defaults to `CG_SELF_UPDATE_REPO` at build time or empty (unbound custom build).
+    #[serde(default = "default_self_update_repo")]
+    pub self_update_repo: String,
+
     // ---- Legacy v2/v3 fields: read-only migration inputs, never serialized in v4 ----
     #[serde(default, skip_serializing, rename = "cut_network")]
     pub legacy_cut_network: Option<bool>,
@@ -228,6 +256,14 @@ impl Default for Config {
             auto_upd_check: true,
             require_antigravity_proxy: true,
             last_seen_antigravity_version: None,
+            bettbox_enabled: true,
+            bettbox_sync_port: true,
+            bettbox_ensure_find_process: true,
+            bettbox_auto_failover: true,
+            bettbox_strict_landing_only: true,
+            bettbox_preferred_group: String::new(),
+            keep_antigravity_alive_on_trip: true,
+            self_update_repo: default_self_update_repo(),
             legacy_cut_network: None,
             legacy_disable_network_adapters: None,
             allowed_ips: Vec::new(),
@@ -374,6 +410,18 @@ impl Config {
         }
         if self.proxy_port == 0 {
             self.proxy_port = default_proxy_port();
+        }
+        self.bettbox_preferred_group = self.bettbox_preferred_group.trim().to_string();
+        let raw_repo = self.self_update_repo.trim();
+        if raw_repo.eq_ignore_ascii_case(crate::model::UNBOUND_SELF_UPDATE_SENTINEL)
+            || raw_repo.eq_ignore_ascii_case("local")
+        {
+            self.self_update_repo = crate::model::UNBOUND_SELF_UPDATE_SENTINEL.to_string();
+        } else if raw_repo.is_empty() || raw_repo.eq_ignore_ascii_case("daha1216/ClaudeGuard") {
+            self.self_update_repo = default_self_update_repo();
+        } else {
+            self.self_update_repo = crate::model::normalize_github_repo_slug(raw_repo)
+                .unwrap_or_else(default_self_update_repo);
         }
 
         self.allowed_ips.clear();
@@ -660,5 +708,38 @@ mod tests {
                 .expect_regions
                 .is_empty()
         );
+    }
+
+    #[test]
+    fn bettbox_and_antigravity_flags_default_and_roundtrip() {
+        let def = Config::default();
+        assert!(def.bettbox_enabled);
+        assert!(def.bettbox_sync_port);
+        assert!(def.bettbox_ensure_find_process);
+        assert!(def.bettbox_auto_failover);
+        assert!(def.bettbox_strict_landing_only);
+        assert!(def.bettbox_preferred_group.is_empty());
+        assert!(def.keep_antigravity_alive_on_trip);
+
+        let custom = r#"{
+            "version": 4,
+            "bettbox_enabled": false,
+            "bettbox_sync_port": false,
+            "bettbox_ensure_find_process": false,
+            "bettbox_auto_failover": false,
+            "bettbox_preferred_group": "  AI 严选  ",
+            "keep_antigravity_alive_on_trip": false
+        }"#;
+        let parsed = Config::from_json_str(custom).expect("parse custom bettbox config");
+        assert!(!parsed.bettbox_enabled);
+        assert!(!parsed.bettbox_sync_port);
+        assert!(!parsed.bettbox_ensure_find_process);
+        assert!(!parsed.bettbox_auto_failover);
+        assert_eq!(parsed.bettbox_preferred_group, "AI 严选");
+        assert!(!parsed.keep_antigravity_alive_on_trip);
+
+        let json = serde_json::to_string(&parsed).expect("serialize");
+        let back = Config::from_json_str(&json).expect("roundtrip");
+        assert_eq!(back, parsed);
     }
 }

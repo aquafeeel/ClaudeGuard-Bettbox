@@ -1456,11 +1456,13 @@ pub fn hydrate_summary_locals(
     ag_proxy: &AntigravityProxyStatus,
     local: &LocalClientVersions,
 ) {
+    let cg_repo_default = cg_protocol::normalize_github_repo_slug(&summary.claudeguard.repo)
+        .unwrap_or_else(|| cg_protocol::CUSTOM_UNBOUND_REPO_LABEL.to_string());
     ensure_slot(
         &mut summary.claudeguard,
         "claudeguard",
         "ClaudeGuard 主程序",
-        CLAUDEGUARD_REPO,
+        &cg_repo_default,
     );
     summary.claudeguard.installed_version = Some(normalize_version(cg_version));
 
@@ -1568,11 +1570,13 @@ pub fn hydrate_summary_locals(
 }
 
 fn ensure_component_defaults(summary: &mut UpdateSummary, cg_version: &str) {
+    let cg_repo_default = cg_protocol::normalize_github_repo_slug(&summary.claudeguard.repo)
+        .unwrap_or_else(|| cg_protocol::CUSTOM_UNBOUND_REPO_LABEL.to_string());
     ensure_slot(
         &mut summary.claudeguard,
         "claudeguard",
         "ClaudeGuard 主程序",
-        CLAUDEGUARD_REPO,
+        &cg_repo_default,
     );
     summary.claudeguard.installed_version = Some(normalize_version(cg_version));
     ensure_slot(
@@ -1669,11 +1673,21 @@ where
     let mut next = prev.clone();
     next.id = "claudeguard".to_string();
     next.name = "ClaudeGuard 主程序".to_string();
-    next.repo = CLAUDEGUARD_REPO.to_string();
     next.installed_version = Some(cur.clone());
     next.checked_at = Some(now_secs);
 
-    match fetcher(CLAUDEGUARD_REPO, &["-setup.exe", ".exe"]) {
+    let Some(target_repo) = cg_protocol::normalize_github_repo_slug(&prev.repo) else {
+        next.repo = cg_protocol::CUSTOM_UNBOUND_REPO_LABEL.to_string();
+        next.phase = UpdateCheckPhase::UpToDate;
+        next.latest_version = Some(cur.clone());
+        next.release_url = None;
+        next.asset_url = None;
+        next.note = format!("当前 v{cur} 为独立定制版（可在更新页绑定你自己的 GitHub 仓库）");
+        return next;
+    };
+    next.repo = target_repo.clone();
+
+    match fetcher(&target_repo, &["-setup.exe", ".exe"]) {
         Ok(rel) => {
             next.latest_version = Some(rel.version.clone());
             next.release_url = (!rel.html_url.is_empty()).then_some(rel.html_url);
@@ -1687,8 +1701,17 @@ where
             }
         }
         Err(err) => {
-            next.phase = UpdateCheckPhase::Failed;
-            next.note = format!("检查 ClaudeGuard 更新失败：{err}");
+            let err_str = err.to_string();
+            if err_str.contains("404") {
+                next.phase = UpdateCheckPhase::UpToDate;
+                next.latest_version = Some(cur.clone());
+                next.release_url = Some(format!("https://github.com/{target_repo}/releases"));
+                next.asset_url = None;
+                next.note = format!("定制版仓库 {target_repo} 暂未发布 Release（当前 v{cur}）");
+            } else {
+                next.phase = UpdateCheckPhase::Failed;
+                next.note = format!("检查 ClaudeGuard 更新失败：{err}");
+            }
         }
     }
     next
@@ -1972,29 +1995,37 @@ pub fn check_all_updates_full(
         .filter(|s| !s.is_empty());
     let matches = |keys: &[&str]| -> bool { filter.as_deref().is_none_or(|f| keys.contains(&f)) };
 
-    let mut gh_results: std::collections::HashMap<&'static str, PlatformResult<GithubReleaseInfo>> =
+    let mut gh_results: std::collections::HashMap<String, PlatformResult<GithubReleaseInfo>> =
         std::collections::HashMap::new();
     let mut client_results: std::collections::HashMap<
         &'static str,
         PlatformResult<RemoteClientVersion>,
     > = std::collections::HashMap::new();
+    let custom_cg_repo = cg_protocol::normalize_github_repo_slug(&prev.claudeguard.repo);
 
     std::thread::scope(|s| {
-        let mut gh_handles = Vec::new();
+        let mut gh_handles: Vec<(
+            String,
+            std::thread::ScopedJoinHandle<'_, PlatformResult<GithubReleaseInfo>>,
+        )> = Vec::new();
         let mut client_handles = Vec::new();
 
         if matches(&["claudeguard"]) {
-            gh_handles.push((
-                CLAUDEGUARD_REPO,
-                s.spawn(|| {
-                    fetch_github_latest_release(
-                        route,
-                        CLAUDEGUARD_REPO,
-                        &["-setup.exe", ".exe"],
-                        DEFAULT_UPDATE_CHECK_TIMEOUT,
-                    )
-                }),
-            ));
+            if let Some(ref cg_repo) = custom_cg_repo {
+                let repo_owned = cg_repo.clone();
+                let repo_for_req = cg_repo.clone();
+                gh_handles.push((
+                    repo_owned,
+                    s.spawn(move || {
+                        fetch_github_latest_release(
+                            route,
+                            &repo_for_req,
+                            &["-setup.exe", ".exe"],
+                            DEFAULT_UPDATE_CHECK_TIMEOUT,
+                        )
+                    }),
+                ));
+            }
         }
         if ag_proxy.installed
             && matches(&[
@@ -2005,7 +2036,7 @@ pub fn check_all_updates_full(
             ])
         {
             gh_handles.push((
-                ANTIGRAVITY_PROXY_REPO,
+                ANTIGRAVITY_PROXY_REPO.to_string(),
                 s.spawn(|| {
                     fetch_github_latest_release(
                         route,
@@ -2393,7 +2424,8 @@ mod tests {
 
     #[test]
     fn check_all_updates_orchestrates_all_phases_and_component_filter() {
-        let prev = UpdateSummary::default();
+        let mut prev = UpdateSummary::default();
+        prev.claudeguard.repo = CLAUDEGUARD_REPO.into();
         let ag_healthy = AntigravityProxyStatus {
             installed: true,
             dll_present: true,
@@ -2580,12 +2612,14 @@ mod tests {
             injector_version: Some("2.6.3".into()),
             ..AntigravityProxyStatus::default()
         };
+        let mut prev_full = UpdateSummary::default();
+        prev_full.claudeguard.repo = CLAUDEGUARD_REPO.into();
         let summary = check_all_updates_full_with_fetchers(
             "4.0.0",
             &ag_healthy,
             &local,
             None,
-            &UpdateSummary::default(),
+            &prev_full,
             5000,
             |repo, _| {
                 Ok(GithubReleaseInfo {

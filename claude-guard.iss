@@ -25,8 +25,8 @@
   #define MyAppVersionStr GetVersionNumbersString(AddBackslash(BackendReleaseDir) + 'claudeguard-daemon.exe')
 #endif
 #define MyAppVersion MyAppVersionStr
-#define MyAppPublisher "daha1216"
-#define MyAppURL "https://github.com/daha1216/ClaudeGuard"
+#define MyAppPublisher "aquafeeel"
+#define MyAppURL "https://github.com/aquafeeel/ClaudeGuard-Bettbox"
 #define MyAppGuiExeName "claudeguard-gui.exe"
 #define MyAppDaemonExeName "claudeguard-daemon.exe"
 #define MyAppCliExeName "claudeguard-cli.exe"

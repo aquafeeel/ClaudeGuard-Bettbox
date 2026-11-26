@@ -12,13 +12,16 @@ pub use config::{
 };
 pub use model::{
     AccessEvidence, AccessLevel, AgentKind, AgentRuntimeStatus, AnchorKind, AntigravityProxyState,
-    AntigravityProxyStatus, AppliedEnv, BUILTIN_TARGET_IDS, ComponentUpdateStatus, CutMode,
-    DefenseCheckItem, DefenseSelfCheck, EnvCheck, EnvInfo, Evaluation, FeishuStatus, IpRule,
-    Ipv4Cidr, LeakConn, LeakReport, LeakShieldStatus, LogEntry, LogLevel, MihomoNodeInfo,
-    MihomoStatus, OnboardingOption, OnboardingProbeResult, OnboardingStrategy, PolicyPreset, PolicyVerdict, ProbeResult, SelfCheckStatus, Target,
-    TargetState, TargetStatus, ThemeMode, TimelineBucket, TimelineStatus, ToastNotificationEvent,
-    TripInfo, UpdateCheckPhase, UpdateSummary, default_builtin_targets, ensure_builtin_targets,
-    ip_hit, is_builtin_target, is_known_region, matched_ip_rule, normalize_ip,
+    AntigravityProxyStatus, AppliedEnv, BUILTIN_TARGET_IDS, CUSTOM_UNBOUND_REPO_LABEL,
+    ComponentUpdateStatus, CutMode, DEFAULT_FORK_SELF_UPDATE_REPO, DefenseCheckItem,
+    DefenseSelfCheck, EnvCheck, EnvInfo, Evaluation, FeishuStatus, IpRule, Ipv4Cidr,
+    LandingChainTopology, LandingSlotInput, LandingSlotPublic, LeakConn, LeakReport,
+    LeakShieldStatus, LogEntry, LogLevel, MihomoNodeInfo, MihomoStatus, OnboardingOption,
+    OnboardingProbeResult, OnboardingStrategy, PolicyPreset, PolicyVerdict, ProbeResult,
+    SelfCheckStatus, Target, TargetState, TargetStatus, ThemeMode, TimelineBucket, TimelineStatus,
+    ToastNotificationEvent, TripInfo, UNBOUND_SELF_UPDATE_SENTINEL, UpdateCheckPhase,
+    UpdateSummary, default_builtin_targets, ensure_builtin_targets, ip_hit, is_builtin_target,
+    is_known_region, matched_ip_rule, normalize_github_repo_slug, normalize_ip,
     normalize_ip_or_cidr, normalize_region, region_hit, region_name,
 };
 pub use pipe::{

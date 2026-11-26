@@ -1,7 +1,7 @@
 //! Named Pipe wire protocol (`PipeRequest` / `PipeResponse`) and 4-byte LE framing.
 
 use crate::config::Config;
-use crate::model::{LogEntry, OnboardingProbeResult, PolicyPreset};
+use crate::model::{LandingSlotInput, LogEntry, OnboardingProbeResult, PolicyPreset};
 use crate::snapshot::GuardSnapshot;
 use crate::state::OperationReceipt;
 use serde::de::DeserializeOwned;
@@ -119,6 +119,20 @@ pub enum PipeRequest {
     },
     RollbackEnvAlignment,
     ExportDiagnostics,
+    SaveBettboxConnector {
+        #[serde(default)]
+        controller_url: Option<String>,
+        #[serde(default)]
+        secret: Option<String>,
+        #[serde(default)]
+        clear_secret: bool,
+    },
+    SaveBettboxLandingSlot {
+        slot: LandingSlotInput,
+    },
+    ImportBettboxLandingSlots,
+    FixBettboxProcessMode,
+    ExportBettboxOverrideScript,
 }
 
 /// Responses sent from the daemon back to GUI/CLI clients over the Named Pipe.
@@ -423,8 +437,29 @@ mod tests {
             },
             PipeRequest::RollbackEnvAlignment,
             PipeRequest::ExportDiagnostics,
+            PipeRequest::SaveBettboxConnector {
+                controller_url: Some("http://127.0.0.1:9090".into()),
+                secret: Some("demo-secret".into()),
+                clear_secret: false,
+            },
+            PipeRequest::SaveBettboxLandingSlot {
+                slot: LandingSlotInput {
+                    slot: "A".into(),
+                    name: "美国静态-A".into(),
+                    enabled: true,
+                    server: "198.51.100.10".into(),
+                    port: 443,
+                    username: "demo-user".into(),
+                    password: Some("demo-pass".into()),
+                    clear_password: false,
+                    udp: true,
+                },
+            },
+            PipeRequest::ImportBettboxLandingSlots,
+            PipeRequest::FixBettboxProcessMode,
+            PipeRequest::ExportBettboxOverrideScript,
         ];
-        assert_eq!(all.len(), 24);
+        assert_eq!(all.len(), 29);
         for req in all {
             let frame = encode_frame(&req).expect("encode");
             let decoded: PipeRequest = decode_frame(&frame).expect("decode");

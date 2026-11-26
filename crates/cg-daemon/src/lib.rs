@@ -11,6 +11,7 @@
 //! - [`disarm`]: Persistent user disarm intent marker.
 //! - [`cli`]: Scriptable `--check`, `--restore`, and `--status` command-line logic.
 
+pub mod bettbox_store;
 pub mod cli;
 pub mod config_store;
 pub mod coordinator;

@@ -12,9 +12,10 @@ use crate::motion::{
     spring_sheet, spring_snappy, sync_windows_reduce_motion,
 };
 use crate::protocol::{
-    ANCHOR_KINDS, AnchorKind, Config, DEFAULT_PIPE_NAME, GuardSnapshot, Lifecycle, LogEntry,
-    LogLevel, OnboardingProbeResult, OperationStatus, POLICY_PRESETS, PipeRequest, PipeResponse,
-    PolicyPreset, Target, UpdateCheckPhase, normalize_ip_or_cidr,
+    ANCHOR_KINDS, AnchorKind, Config, DEFAULT_PIPE_NAME, GuardSnapshot, LandingSlotInput,
+    Lifecycle, LogEntry, LogLevel, OnboardingProbeResult, OperationStatus, POLICY_PRESETS,
+    PipeRequest, PipeResponse, PolicyPreset, Target, UNBOUND_SELF_UPDATE_SENTINEL,
+    UpdateCheckPhase, normalize_ip_or_cidr,
 };
 use crate::state::{
     ConsoleProjection, ConsoleProjectionInput, DraftStore, HudProjection, NavSection, TargetDraft,
@@ -22,8 +23,9 @@ use crate::state::{
     project_hud, split_tokens,
 };
 use crate::theme::{
-    THEME_MODES, THEME_STYLES, ThemeMode, ThemePalette, ThemeStyle, layout, load_saved_theme_style,
-    resolve_styled_palette, save_theme_style, system_prefers_light_theme, theme_mode_label,
+    BadgeTone, THEME_MODES, THEME_STYLES, ThemeMode, ThemePalette, ThemeStyle, layout,
+    load_saved_theme_style, resolve_styled_palette, save_theme_style, system_prefers_light_theme,
+    theme_mode_label,
 };
 use crate::tray_win::{
     LogicalRect, SingleInstanceOutcome, TrayChannel, TrayEvent, TrayHandle, TrayTone,
@@ -33,8 +35,9 @@ use crate::tray_win::{
 };
 use crate::views;
 use crate::widgets::controls::{
-    float_shadow, liquid_glass_pill, offset_pane, segmented_capsule_item, segmented_capsule_track,
-    spinning_ui_icon,
+    ButtonKind, action_button, float_shadow, liquid_glass_pill, offset_pane, pulse_status_dot,
+    segmented_capsule_item, segmented_capsule_track, spinning_action_button, spinning_ui_icon,
+    tone_tag,
 };
 use crate::widgets::text_input::{self, ActivePaletteGlobal, DraftTextInput};
 use gpui::{
@@ -75,6 +78,9 @@ struct RequestOptions {
     is_ui_pref_save: bool,
     clear_targets_dirty_on_ok: bool,
     clear_feishu_inputs_on_ok: bool,
+    clear_bettbox_inputs_on_ok: bool,
+    clear_landing_password_on_ok: bool,
+    reset_landing_dirty_on_ok: bool,
 }
 
 /// Contextual one-click recovery action attached to Dynamic-Island floating toasts.
@@ -82,9 +88,150 @@ struct RequestOptions {
 pub enum ToastAction {
     OpenExplorerPath(String),
     JumpAntigravityRepair,
+    JumpBettboxConnector,
     RearmNow,
     JumpBreaker,
     CopyText { label: &'static str, text: String },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum AdvisoryAction {
+    ExportBettboxScript,
+    FixBettboxProc,
+    RepairAntigravity,
+    SyncShield,
+    JumpBettbox,
+    JumpAntigravity,
+    JumpShield,
+    JumpUpdates,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AdvisoryNotice {
+    pub id: &'static str,
+    pub tag: &'static str,
+    pub tone: BadgeTone,
+    pub title: String,
+    pub detail: String,
+    pub primary_label: &'static str,
+    pub primary_action: AdvisoryAction,
+    pub locate_label: Option<&'static str>,
+    pub locate_action: Option<AdvisoryAction>,
+    pub auto_pop: bool,
+}
+
+/// 汇总当前需要用户知晓或一键执行的智能操作推送项（状态消除后自动清空）。
+pub fn collect_advisories(snap: &GuardSnapshot) -> Vec<AdvisoryNotice> {
+    let mut items = Vec::new();
+
+    if snap.config.bettbox_enabled && snap.mihomo.script_sync_needed {
+        let detail = if snap.mihomo.script_sync_reason.trim().is_empty() {
+            "检测到新版防直连规则模板或落地槽位变更，建议立即重新生成并同步 Bettbox 脚本。"
+                .to_string()
+        } else {
+            snap.mihomo.script_sync_reason.clone()
+        };
+        items.push(AdvisoryNotice {
+            id: "bettbox-script-sync",
+            tag: "脚本待同步",
+            tone: BadgeTone::Warn,
+            title: "重新点一次「生成并同步 Bettbox 脚本」".to_string(),
+            detail,
+            primary_label: "立即生成同步",
+            primary_action: AdvisoryAction::ExportBettboxScript,
+            locate_label: Some("定位高亮按钮 →"),
+            locate_action: Some(AdvisoryAction::JumpBettbox),
+            auto_pop: true,
+        });
+    }
+
+    if snap.config.bettbox_enabled
+        && snap.mihomo.available
+        && snap.mihomo.find_process_mode.eq_ignore_ascii_case("off")
+    {
+        items.push(AdvisoryNotice {
+            id: "bettbox-proc-off",
+            tag: "防漏必开",
+            tone: BadgeTone::Fail,
+            title: "Bettbox 进程查找处于关闭状态 (off)".to_string(),
+            detail: "关闭进程查找会导致 Antigravity / Claude / Codex 进程名防直连规则失效，建议一键开启为 strict。"
+                .to_string(),
+            primary_label: "一键开启 strict",
+            primary_action: AdvisoryAction::FixBettboxProc,
+            locate_label: Some("前往连接器 →"),
+            locate_action: Some(AdvisoryAction::JumpBettbox),
+            auto_pop: true,
+        });
+    }
+
+    if snap.config.require_antigravity_proxy
+        && snap.antigravity_proxy.installed
+        && !snap.antigravity_proxy.is_ready_for_launch()
+    {
+        items.push(AdvisoryNotice {
+            id: "ag-proxy-unready",
+            tag: "注入待修复",
+            tone: BadgeTone::Fail,
+            title: "Antigravity 免 TUN 代理注入未就绪".to_string(),
+            detail: "客户端升级后可能覆盖了代理注入组件，建议执行一键热修复恢复受管通道。"
+                .to_string(),
+            primary_label: "一键热修复",
+            primary_action: AdvisoryAction::RepairAntigravity,
+            locate_label: Some("前往注入页 →"),
+            locate_action: Some(AdvisoryAction::JumpAntigravity),
+            auto_pop: true,
+        });
+    }
+
+    if snap.config.leak_shield_quic != snap.leak_shield.quic_blocked
+        || snap.config.leak_shield_dns_doh != snap.leak_shield.dns_doh_blocked
+        || snap.config.leak_shield_ipv6 != snap.leak_shield.ipv6_blocked
+    {
+        items.push(AdvisoryNotice {
+            id: "shield-unsynced",
+            tag: "护盾待同步",
+            tone: BadgeTone::Warn,
+            title: "防漏护盾配置尚未同步至 Windows 防火墙".to_string(),
+            detail: "检测到 QUIC / DNS / IPv6 阻断开关与系统防火墙实际规则不一致。".to_string(),
+            primary_label: "一键同步护盾",
+            primary_action: AdvisoryAction::SyncShield,
+            locate_label: Some("前往护盾页 →"),
+            locate_action: Some(AdvisoryAction::JumpShield),
+            auto_pop: false,
+        });
+    }
+
+    let update_cnt = [
+        &snap.updates.claudeguard,
+        &snap.updates.antigravity_proxy,
+        &snap.updates.claude_desktop,
+        &snap.updates.claude_code,
+        &snap.updates.codex_desktop,
+        &snap.updates.codex_cli,
+        &snap.updates.antigravity_ide,
+        &snap.updates.antigravity_cn,
+        &snap.updates.ag_usage_monitor,
+        &snap.updates.ag_capsule,
+    ]
+    .iter()
+    .filter(|slot| slot.phase == UpdateCheckPhase::UpdateAvailable)
+    .count();
+    if update_cnt > 0 {
+        items.push(AdvisoryNotice {
+            id: "updates-available",
+            tag: "发现新版",
+            tone: BadgeTone::Warn,
+            title: format!("检测到 {update_cnt} 项组件或客户端可更新"),
+            detail: "可前往「更新」页查看版本对比或下载最新安装包。".to_string(),
+            primary_label: "前往更新页 →",
+            primary_action: AdvisoryAction::JumpUpdates,
+            locate_label: None,
+            locate_action: None,
+            auto_pop: false,
+        });
+    }
+
+    items
 }
 
 /// Scoped in-flight action keys so one pending RPC doesn't disable unrelated controls or spinners.
@@ -99,6 +246,12 @@ pub enum ActionScope {
     SyncLeakShield,
     SaveFeishu,
     TestFeishu,
+    SaveBettbox,
+    SaveLandingSlot,
+    ImportBettboxSlots,
+    SwitchBettboxNode,
+    FixBettboxProc,
+    ExportBettboxOverride,
     EnvAlign,
     SaveTargets,
     LaunchGate(String),
@@ -140,11 +293,12 @@ impl BreakerSubTab {
     }
 }
 
-/// Sub-tabs for Mode B `防漏` page (no Mihomo proxy-policy mutation).
+/// Sub-tabs for Mode B `防漏` page.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum EnvSubTab {
     #[default]
     Shield,
+    Bettbox,
     Antigravity,
     Timezone,
 }
@@ -153,8 +307,9 @@ impl EnvSubTab {
     const fn index(self) -> usize {
         match self {
             Self::Shield => 0,
-            Self::Antigravity => 1,
-            Self::Timezone => 2,
+            Self::Bettbox => 1,
+            Self::Antigravity => 2,
+            Self::Timezone => 3,
         }
     }
 }
@@ -218,7 +373,7 @@ pub const USAGE: &str = concat!(
     "  --tray                    启动后驻留系统托盘（0 窗口、0 VRAM），点击托盘呼出 HUD\n",
     "  --hud                     启动即打开 Mode A 快捷托盘 HUD (398x432)\n",
     "  --nav <section>           指定主控制台默认打开的页面（默认 overview）\n",
-    "  --subtab <name>           指定子标签（rules|live|shield|antigravity|tz|events|feishu）\n",
+    "  --subtab <name>           指定子标签（rules|live|shield|bettbox|antigravity|tz|events|feishu）\n",
     "  --plugins                 启动后自动打开 Antigravity 精选插件与更新弹窗\n",
     "  --theme <mode>            初始主题覆盖：light | dark | auto\n",
     "  --demo <scenario>         独立演示模式：pass | trip | disarmed | wizard（不连接真实守护）\n",
@@ -306,6 +461,14 @@ pub struct InputHandles {
     pub target_regions: HashMap<String, Entity<DraftTextInput>>,
     pub feishu_webhook: Entity<DraftTextInput>,
     pub feishu_secret: Entity<DraftTextInput>,
+    pub bettbox_url: Entity<DraftTextInput>,
+    pub bettbox_secret: Entity<DraftTextInput>,
+    pub landing_name: Entity<DraftTextInput>,
+    pub landing_server: Entity<DraftTextInput>,
+    pub landing_port: Entity<DraftTextInput>,
+    pub landing_username: Entity<DraftTextInput>,
+    pub landing_password: Entity<DraftTextInput>,
+    pub upd_self_repo: Entity<DraftTextInput>,
     pub onboarding_cidr: Entity<DraftTextInput>,
     pub onboarding_regions: Entity<DraftTextInput>,
 }
@@ -325,6 +488,8 @@ pub struct AppController {
     pub nav_section: NavSection,
     pub policy_menu_open: bool,
     pub theme_menu_open: bool,
+    pub advisory_menu_open: bool,
+    pub auto_popped_advisory_sig: String,
     pub breaker_tab: BreakerSubTab,
     pub env_tab: EnvSubTab,
     pub notify_tab: NotifySubTab,
@@ -363,6 +528,13 @@ pub struct AppController {
     pub pending_ui_prefs_ops: usize,
     pub feishu_initialized: bool,
     pub feishu_dirty: bool,
+    pub bettbox_dirty: bool,
+    pub landing_initialized: bool,
+    pub landing_dirty: bool,
+    pub upd_repo_initialized: bool,
+    pub upd_repo_dirty: bool,
+    pub startup_self_check_done: bool,
+    pub startup_self_check_running: bool,
     pub last_seen_toast_seq: Option<u64>,
     pub last_tray_state: Option<(TrayTone, bool, String)>,
     pub hud_auto_dismissed_at: Option<Instant>,
@@ -564,6 +736,118 @@ impl AppController {
                 Some(AppController::save_feishu_from_drafts),
                 cx,
             ),
+            bettbox_url: make_input(
+                "留空自动发现，或填如 9090 / 127.0.0.1:9090",
+                false,
+                false,
+                true,
+                |ctrl, text| {
+                    let was_dirty = ctrl.bettbox_dirty;
+                    ctrl.drafts.bettbox_url = text.to_string();
+                    ctrl.bettbox_dirty = true;
+                    !was_dirty
+                },
+                Some(AppController::save_bettbox_from_drafts),
+                cx,
+            ),
+            bettbox_secret: make_input(
+                "Bettbox 控制密码（留空保留现有加密密钥）",
+                false,
+                true,
+                true,
+                |ctrl, text| {
+                    let was_dirty = ctrl.bettbox_dirty;
+                    ctrl.drafts.bettbox_secret = text.to_string();
+                    ctrl.bettbox_dirty = true;
+                    !was_dirty
+                },
+                Some(AppController::save_bettbox_from_drafts),
+                cx,
+            ),
+            landing_name: make_input(
+                "如：美国住宅-A",
+                true,
+                false,
+                false,
+                |ctrl, text| {
+                    let was_dirty = ctrl.landing_dirty;
+                    ctrl.drafts.landing_name = text.to_string();
+                    ctrl.landing_dirty = true;
+                    !was_dirty
+                },
+                Some(AppController::save_landing_slot_from_drafts),
+                cx,
+            ),
+            landing_server: make_input(
+                "落地 IP 或域名（如 198.51.100.11）",
+                true,
+                false,
+                true,
+                |ctrl, text| {
+                    let was_dirty = ctrl.landing_dirty;
+                    ctrl.drafts.landing_server = text.to_string();
+                    ctrl.landing_dirty = true;
+                    !was_dirty
+                },
+                Some(AppController::save_landing_slot_from_drafts),
+                cx,
+            ),
+            landing_port: make_input(
+                "端口（如 443 / 9868）",
+                true,
+                false,
+                true,
+                |ctrl, text| {
+                    let was_dirty = ctrl.landing_dirty;
+                    ctrl.drafts.landing_port = text.to_string();
+                    ctrl.landing_dirty = true;
+                    !was_dirty
+                },
+                Some(AppController::save_landing_slot_from_drafts),
+                cx,
+            ),
+            landing_username: make_input(
+                "SOCKS5 账号（可选）",
+                true,
+                false,
+                true,
+                |ctrl, text| {
+                    let was_dirty = ctrl.landing_dirty;
+                    ctrl.drafts.landing_username = text.to_string();
+                    ctrl.landing_dirty = true;
+                    !was_dirty
+                },
+                Some(AppController::save_landing_slot_from_drafts),
+                cx,
+            ),
+            landing_password: make_input(
+                "SOCKS5 密码（留空保留已存 DPAPI 密钥）",
+                true,
+                true,
+                true,
+                |ctrl, text| {
+                    let was_dirty = ctrl.landing_dirty;
+                    ctrl.drafts.landing_password = text.to_string();
+                    ctrl.landing_dirty = true;
+                    !was_dirty
+                },
+                Some(AppController::save_landing_slot_from_drafts),
+                cx,
+            ),
+            upd_self_repo: make_input(
+                "如 aquafeeel/ClaudeGuard-Bettbox（留空关闭主程序远程更新源）",
+                true,
+                false,
+                true,
+                |ctrl, text| {
+                    let was_dirty = ctrl.upd_repo_dirty;
+                    ctrl.drafts.self_update_repo = text.to_string();
+                    ctrl.upd_repo_dirty = true;
+                    !was_dirty
+                },
+                Some(AppController::save_self_update_repo_from_draft),
+                cx,
+            ),
             onboarding_cidr: make_input(
                 "如 203.0.113.0/24（可选）",
                 true,
@@ -605,6 +889,7 @@ impl AppController {
             _ => BreakerSubTab::Rules,
         };
         let env_tab = match args.initial_subtab.as_deref() {
+            Some("bettbox" | "mihomo") => EnvSubTab::Bettbox,
             Some("antigravity" | "ag") => EnvSubTab::Antigravity,
             Some("tz" | "timezone") => EnvSubTab::Timezone,
             _ => EnvSubTab::Shield,
@@ -628,6 +913,8 @@ impl AppController {
             nav_section: args.initial_nav,
             policy_menu_open: false,
             theme_menu_open: false,
+            advisory_menu_open: false,
+            auto_popped_advisory_sig: String::new(),
             breaker_tab,
             env_tab,
             notify_tab,
@@ -666,6 +953,13 @@ impl AppController {
             pending_ui_prefs_ops: 0,
             feishu_initialized: false,
             feishu_dirty: false,
+            bettbox_dirty: false,
+            landing_initialized: false,
+            landing_dirty: false,
+            upd_repo_initialized: false,
+            upd_repo_dirty: false,
+            startup_self_check_done: false,
+            startup_self_check_running: false,
             last_seen_toast_seq: None,
             last_tray_state: None,
             hud_auto_dismissed_at: None,
@@ -1020,6 +1314,10 @@ impl AppController {
             self.theme_menu_open = false;
             changed = true;
         }
+        if self.advisory_menu_open {
+            self.advisory_menu_open = false;
+            changed = true;
+        }
         if self.open_region_picker_for.is_some() {
             self.open_region_picker_for = None;
             changed = true;
@@ -1305,11 +1603,317 @@ impl AppController {
             self.feishu_initialized = true;
             self.feishu_dirty = false;
         }
+        let need_landing_hydrate = (!self.landing_initialized || !self.landing_dirty)
+            && !snapshot.mihomo.landing_slots.is_empty();
+        let hydrate_idx = self.drafts.landing_slot_index.min(4);
+        let hydrate_slot = if need_landing_hydrate {
+            snapshot.mihomo.landing_slots.get(hydrate_idx).cloned()
+        } else {
+            None
+        };
+        let need_upd_repo_hydrate = !self.upd_repo_initialized || !self.upd_repo_dirty;
+        let next_self_repo = if snapshot
+            .config
+            .self_update_repo
+            .trim()
+            .eq_ignore_ascii_case(UNBOUND_SELF_UPDATE_SENTINEL)
+        {
+            String::new()
+        } else {
+            snapshot.config.self_update_repo.clone()
+        };
+        let trigger_startup_check = !self.startup_self_check_done
+            && !self.client.is_demo()
+            && (snapshot.lifecycle != Lifecycle::Unconfigured || self.onboarding_dismissed);
+        let high_prio_sig: String = collect_advisories(&snapshot)
+            .into_iter()
+            .filter(|a| a.auto_pop)
+            .map(|a| a.id)
+            .collect::<Vec<_>>()
+            .join("|");
+        let can_auto_pop = !self.show_onboarding
+            && (snapshot.lifecycle != Lifecycle::Unconfigured || self.onboarding_dismissed);
         self.snapshot = Some(Arc::new(snapshot));
+        if let Some(slot_pub) = hydrate_slot {
+            self.hydrate_landing_inputs_from_slot(&slot_pub, cx);
+            self.landing_initialized = true;
+            self.landing_dirty = false;
+        }
+        if need_upd_repo_hydrate {
+            self.drafts.self_update_repo = next_self_repo.clone();
+            self.inputs
+                .upd_self_repo
+                .update(cx, |i, cx| i.set_text_silent(&next_self_repo, cx));
+            self.upd_repo_initialized = true;
+            self.upd_repo_dirty = false;
+        }
+        if high_prio_sig.is_empty() {
+            self.auto_popped_advisory_sig.clear();
+        } else if can_auto_pop && high_prio_sig != self.auto_popped_advisory_sig {
+            self.auto_popped_advisory_sig = high_prio_sig;
+            self.advisory_menu_open = true;
+            self.policy_menu_open = false;
+            self.theme_menu_open = false;
+        }
         self.snapshot_seq = self.snapshot_seq.wrapping_add(1);
         self.invalidate_console_cache();
         self.invalidate_hud_cache();
         self.sync_tray_status();
+        if trigger_startup_check {
+            self.startup_self_check_done = true;
+            self.run_startup_network_self_check(cx);
+        }
+    }
+
+    /// 每次启动主控台（或用户点击手动环境自检）时执行一次全链路网络环境自检：
+    /// 触发真实出口探测并汇总 Bettbox 状态、进程查找模式、当前链式落地与出口合规性。
+    pub fn run_startup_network_self_check(&mut self, cx: &mut Context<Self>) {
+        if self.startup_self_check_running {
+            return;
+        }
+        self.startup_self_check_running = true;
+        self.in_flight.insert(ActionScope::RecheckAll);
+        self.busy_action = true;
+        self.set_toast(
+            "正在执行启动网络环境自检（出口 IP / Bettbox / 进程防漏）…",
+            true,
+            cx,
+        );
+        let client = self.client.clone();
+        cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move { client.exchange(PipeRequest::RecheckNow { target_id: None }) })
+                .await;
+            let _ = this.update(cx, |ctrl, cx| {
+                ctrl.startup_self_check_running = false;
+                ctrl.in_flight.remove(&ActionScope::RecheckAll);
+                ctrl.busy_action = !ctrl.in_flight.is_empty();
+                match res {
+                    Ok(PipeResponse::Snapshot { snapshot }) => {
+                        let summary = Self::format_startup_self_check_toast(&snapshot);
+                        ctrl.apply_snapshot(*snapshot, cx);
+                        ctrl.set_toast_with_action(summary.0, summary.1, summary.2, cx);
+                    }
+                    Ok(PipeResponse::Ack { snapshot, .. }) => {
+                        if let Some(snap) = snapshot {
+                            let summary = Self::format_startup_self_check_toast(&snap);
+                            ctrl.apply_snapshot(*snap, cx);
+                            ctrl.set_toast_with_action(summary.0, summary.1, summary.2, cx);
+                        } else {
+                            ctrl.set_toast("启动网络环境自检完成", true, cx);
+                        }
+                    }
+                    Ok(PipeResponse::Error { message, .. }) => {
+                        ctrl.set_toast(format!("启动网络环境自检未完成：{message}"), false, cx);
+                    }
+                    Ok(_) => {}
+                    Err(err) => {
+                        ctrl.set_toast(format!("启动网络环境自检失败：{err}"), false, cx);
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn format_startup_self_check_toast(
+        snap: &GuardSnapshot,
+    ) -> (String, bool, Option<ToastAction>) {
+        let mut issues: Vec<String> = Vec::new();
+        let mut action: Option<ToastAction> = None;
+
+        if snap.is_tripped() {
+            issues.push("出口已触发熔断隔离".into());
+            action = Some(ToastAction::JumpBreaker);
+        } else {
+            let fail_cnt = snap
+                .targets
+                .iter()
+                .filter(|t| t.state == crate::protocol::TargetState::Fail)
+                .count();
+            if fail_cnt > 0 {
+                issues.push(format!("{fail_cnt} 个受保护目标出口异常"));
+                action = Some(ToastAction::JumpBreaker);
+            }
+        }
+        if snap.config.bettbox_enabled {
+            if !snap.mihomo.available {
+                issues.push("未检测到 Bettbox 外部控制端口".into());
+                if action.is_none() {
+                    action = Some(ToastAction::JumpBettboxConnector);
+                }
+            } else if snap.mihomo.find_process_mode.eq_ignore_ascii_case("off") {
+                issues.push("Bettbox 进程查找未开启 (off)".into());
+                if action.is_none() {
+                    action = Some(ToastAction::JumpBettboxConnector);
+                }
+            } else if snap.mihomo.script_sync_needed {
+                issues.push("Bettbox 覆写脚本有新版规则待同步".into());
+                if action.is_none() {
+                    action = Some(ToastAction::JumpBettboxConnector);
+                }
+            }
+        }
+        if snap.config.require_antigravity_proxy && !snap.antigravity_proxy.is_ready_for_launch() {
+            issues.push("Antigravity 代理注入未就绪".into());
+            if action.is_none() {
+                action = Some(ToastAction::JumpAntigravityRepair);
+            }
+        }
+        if snap.config.env_check && snap.env.mismatched() {
+            issues.push("系统时区/区域与出口不一致".into());
+        }
+
+        let port = snap.mihomo.mixed_port.unwrap_or(snap.config.proxy_port);
+        let interval = snap.config.clamped_interval_secs();
+        if issues.is_empty() {
+            let egress_desc = snap
+                .targets
+                .iter()
+                .find(|t| t.state == crate::protocol::TargetState::Pass)
+                .map(|t| {
+                    format!(
+                        "{} ({}ms)",
+                        t.country.as_deref().unwrap_or("合规"),
+                        t.latency_ms
+                    )
+                })
+                .unwrap_or_else(|| "已就绪".into());
+            let node_desc = if let Some(ref chain) = snap.mihomo.active_chain {
+                format!("链式落地 {}", chain.landing_node)
+            } else if snap.mihomo.available && !snap.mihomo.active_node.is_empty() {
+                snap.mihomo.active_node.clone()
+            } else {
+                format!("代理 :{port}")
+            };
+            (
+                format!(
+                    "启动环境自检通过 · {node_desc} · 出口 {egress_desc} · 心跳每 {interval}s 守护中"
+                ),
+                true,
+                None,
+            )
+        } else {
+            (
+                format!("启动环境自检发现异常：{}", issues.join("；")),
+                false,
+                action,
+            )
+        }
+    }
+
+    pub fn import_bettbox_landing_slots(&mut self, cx: &mut Context<Self>) {
+        self.send_request_inner(
+            PipeRequest::ImportBettboxLandingSlots,
+            RequestOptions {
+                reset_landing_dirty_on_ok: true,
+                ..RequestOptions::default()
+            },
+            cx,
+        );
+    }
+
+    pub fn reset_self_update_repo_draft(&mut self, cx: &mut Context<Self>) {
+        let saved = self
+            .snapshot
+            .as_ref()
+            .map(|s| s.config.self_update_repo.clone())
+            .filter(|r| !r.trim().eq_ignore_ascii_case(UNBOUND_SELF_UPDATE_SENTINEL))
+            .unwrap_or_default();
+        self.drafts.self_update_repo = saved.clone();
+        self.inputs
+            .upd_self_repo
+            .update(cx, |i, cx| i.set_text_silent(&saved, cx));
+        self.upd_repo_dirty = false;
+        self.set_toast("已还原更新源仓库输入", true, cx);
+    }
+
+    pub fn save_self_update_repo_from_draft(&mut self, cx: &mut Context<Self>) {
+        let raw = self.drafts.self_update_repo.trim().to_string();
+        let (persisted, display) = if raw.is_empty() {
+            (UNBOUND_SELF_UPDATE_SENTINEL.to_string(), String::new())
+        } else {
+            match crate::protocol::normalize_github_repo_slug(&raw) {
+                Some(slug) => (slug.clone(), slug),
+                None => {
+                    self.set_toast(
+                        "仓库格式无效，请填写如 aquafeeel/ClaudeGuard-Bettbox（或完整 GitHub 链接），留空可关闭远程源",
+                        false,
+                        cx,
+                    );
+                    return;
+                }
+            }
+        };
+        self.drafts.self_update_repo = display.clone();
+        self.inputs
+            .upd_self_repo
+            .update(cx, |i, cx| i.set_text_silent(&display, cx));
+        self.upd_repo_dirty = false;
+        let toast_msg = if display.is_empty() {
+            "已解绑主程序远程更新源（保持私有定制版）"
+        } else {
+            "已绑定自定义 GitHub 更新源仓库"
+        };
+        self.save_config_patch(
+            move |cfg| cfg.self_update_repo = persisted.clone(),
+            toast_msg,
+            cx,
+        );
+    }
+
+    pub fn run_advisory_action(&mut self, action: AdvisoryAction, cx: &mut Context<Self>) {
+        match action {
+            AdvisoryAction::ExportBettboxScript => {
+                self.advisory_menu_open = false;
+                self.send_request(PipeRequest::ExportBettboxOverrideScript, None, cx);
+            }
+            AdvisoryAction::FixBettboxProc => {
+                self.advisory_menu_open = false;
+                self.send_request(
+                    PipeRequest::FixBettboxProcessMode,
+                    Some("已将 Bettbox 进程查找开启为 strict"),
+                    cx,
+                );
+            }
+            AdvisoryAction::RepairAntigravity => {
+                self.advisory_menu_open = false;
+                self.send_request(
+                    PipeRequest::RepairAntigravityProxy,
+                    Some("已完成 Antigravity 代理注入热修复"),
+                    cx,
+                );
+            }
+            AdvisoryAction::SyncShield => {
+                self.advisory_menu_open = false;
+                self.send_request(
+                    PipeRequest::SyncLeakShield,
+                    Some("已同步防漏护盾规则至 Windows 防火墙"),
+                    cx,
+                );
+            }
+            AdvisoryAction::JumpBettbox => {
+                self.advisory_menu_open = false;
+                self.env_tab = EnvSubTab::Bettbox;
+                self.set_nav(NavSection::Environment, cx);
+            }
+            AdvisoryAction::JumpAntigravity => {
+                self.advisory_menu_open = false;
+                self.env_tab = EnvSubTab::Antigravity;
+                self.set_nav(NavSection::Environment, cx);
+            }
+            AdvisoryAction::JumpShield => {
+                self.advisory_menu_open = false;
+                self.env_tab = EnvSubTab::Shield;
+                self.set_nav(NavSection::Environment, cx);
+            }
+            AdvisoryAction::JumpUpdates => {
+                self.advisory_menu_open = false;
+                self.set_nav(NavSection::Updates, cx);
+            }
+        }
     }
 
     fn sync_input_entities_from_drafts(&mut self, cx: &mut Context<Self>) {
@@ -1488,6 +2092,12 @@ impl AppController {
             PipeRequest::SyncLeakShield => Some(ActionScope::SyncLeakShield),
             PipeRequest::SaveFeishuConfig { .. } => Some(ActionScope::SaveFeishu),
             PipeRequest::TestFeishu { .. } => Some(ActionScope::TestFeishu),
+            PipeRequest::SaveBettboxConnector { .. } => Some(ActionScope::SaveBettbox),
+            PipeRequest::SaveBettboxLandingSlot { .. } => Some(ActionScope::SaveLandingSlot),
+            PipeRequest::ImportBettboxLandingSlots => Some(ActionScope::ImportBettboxSlots),
+            PipeRequest::SwitchProxyNode { .. } => Some(ActionScope::SwitchBettboxNode),
+            PipeRequest::FixBettboxProcessMode => Some(ActionScope::FixBettboxProc),
+            PipeRequest::ExportBettboxOverrideScript => Some(ActionScope::ExportBettboxOverride),
             PipeRequest::ApplyEnvAlignment { .. } | PipeRequest::RollbackEnvAlignment => {
                 Some(ActionScope::EnvAlign)
             }
@@ -1545,8 +2155,13 @@ impl AppController {
             is_ui_pref_save,
             clear_targets_dirty_on_ok,
             clear_feishu_inputs_on_ok,
+            clear_bettbox_inputs_on_ok,
+            clear_landing_password_on_ok,
+            reset_landing_dirty_on_ok,
         } = opts;
         let is_export = matches!(req, PipeRequest::ExportDiagnostics);
+        let is_override_export = matches!(req, PipeRequest::ExportBettboxOverrideScript);
+        let is_slot_import = matches!(req, PipeRequest::ImportBettboxLandingSlots);
         let scope = explicit_scope.or_else(|| Self::scope_for_request(&req));
         let client = self.client.clone();
         self.busy_action = true;
@@ -1592,6 +2207,12 @@ impl AppController {
                         if clear_feishu_inputs_on_ok {
                             ctrl.clear_feishu_draft_inputs(cx);
                         }
+                        if clear_bettbox_inputs_on_ok {
+                            ctrl.clear_bettbox_draft_inputs(cx);
+                        }
+                        if clear_landing_password_on_ok {
+                            ctrl.clear_landing_password_input(cx);
+                        }
                         ctrl.apply_snapshot(*snapshot, cx);
                         if let Some(msg) = ok_msg {
                             ctrl.set_toast(msg, true, cx);
@@ -1609,8 +2230,36 @@ impl AppController {
                             if clear_feishu_inputs_on_ok {
                                 ctrl.clear_feishu_draft_inputs(cx);
                             }
+                            if clear_bettbox_inputs_on_ok {
+                                ctrl.clear_bettbox_draft_inputs(cx);
+                            }
+                            if clear_landing_password_on_ok {
+                                ctrl.clear_landing_password_input(cx);
+                            }
+                            if reset_landing_dirty_on_ok {
+                                ctrl.landing_dirty = false;
+                                ctrl.landing_initialized = false;
+                            }
                         }
                         if let Some(snap) = snapshot {
+                            if is_slot_import {
+                                // 若当前选中的槽位为空而导入结果包含已启用槽位，自动聚焦第一个有效槽位便于用户立即可见
+                                let cur_idx = ctrl.drafts.landing_slot_index.min(4);
+                                let cur_active = snap
+                                    .mihomo
+                                    .landing_slots
+                                    .get(cur_idx)
+                                    .is_some_and(|s| s.is_active_configured());
+                                if !cur_active
+                                    && let Some(first_active) = snap
+                                        .mihomo
+                                        .landing_slots
+                                        .iter()
+                                        .position(|s| s.is_active_configured())
+                                {
+                                    ctrl.drafts.landing_slot_index = first_active;
+                                }
+                            }
                             ctrl.apply_snapshot(*snap, cx);
                         }
                         if let Some(ref rc) = receipt
@@ -1647,6 +2296,28 @@ impl AppController {
                                 Some(path),
                                 cx,
                             );
+                        } else if is_override_export
+                            && let Some(path) = receipt
+                                .as_ref()
+                                .map(|r| r.verified_scope.trim().to_string())
+                                .filter(|p| !p.is_empty())
+                        {
+                            cx.write_to_clipboard(ClipboardItem::new_string(path.clone()));
+                            ctrl.set_toast_with_path(
+                                format!("已生成 Bettbox 覆写脚本并复制路径：{path}"),
+                                true,
+                                Some(path),
+                                cx,
+                            );
+                        } else if is_slot_import
+                            && let Some(detail) = receipt
+                                .as_ref()
+                                .and_then(|r| r.items.first())
+                                .map(|it| it.detail.trim().to_string())
+                                .filter(|s| !s.is_empty())
+                        {
+                            let ok = !detail.contains("失败");
+                            ctrl.set_toast(detail, ok, cx);
                         } else if let Some(msg) = ok_msg {
                             ctrl.set_toast(msg, true, cx);
                         }
@@ -1715,6 +2386,168 @@ impl AppController {
         self.clear_feishu_draft_inputs(cx);
         self.set_toast("已撤销未保存的飞书配置改动", true, cx);
         cx.notify();
+    }
+
+    fn clear_bettbox_draft_inputs(&mut self, cx: &mut Context<Self>) {
+        self.drafts.bettbox_url.clear();
+        self.drafts.bettbox_secret.clear();
+        self.drafts.bettbox_clear_secret = false;
+        self.bettbox_dirty = false;
+        self.inputs
+            .bettbox_url
+            .update(cx, |i, cx| i.set_text_silent("", cx));
+        self.inputs
+            .bettbox_secret
+            .update(cx, |i, cx| i.set_text_silent("", cx));
+    }
+
+    pub fn save_bettbox_from_drafts(&mut self, cx: &mut Context<Self>) {
+        let url_raw = self.drafts.bettbox_url.trim().to_string();
+        let sec_raw = self.drafts.bettbox_secret.trim().to_string();
+        let controller_url = (!url_raw.is_empty()).then_some(url_raw);
+        let secret = (!sec_raw.is_empty()).then_some(sec_raw);
+        let clear_secret = self.drafts.bettbox_clear_secret;
+        self.send_request_inner(
+            PipeRequest::SaveBettboxConnector {
+                controller_url,
+                secret,
+                clear_secret,
+            },
+            RequestOptions {
+                ok_msg: Some("Bettbox 连接器凭据已加密保存并刷新连接".into()),
+                explicit_scope: Some(ActionScope::SaveBettbox),
+                clear_bettbox_inputs_on_ok: true,
+                ..RequestOptions::default()
+            },
+            cx,
+        );
+    }
+
+    pub fn reset_bettbox_drafts(&mut self, cx: &mut Context<Self>) {
+        self.clear_bettbox_draft_inputs(cx);
+        self.set_toast("已撤销未保存的 Bettbox 连接器改动", true, cx);
+        cx.notify();
+    }
+
+    fn hydrate_landing_inputs_from_slot(
+        &mut self,
+        slot: &crate::protocol::LandingSlotPublic,
+        cx: &mut Context<Self>,
+    ) {
+        self.drafts.landing_name = slot.name.clone();
+        self.drafts.landing_enabled = slot.enabled;
+        self.drafts.landing_server = slot.server.clone();
+        self.drafts.landing_port = if slot.port == 0 {
+            "443".into()
+        } else {
+            slot.port.to_string()
+        };
+        self.drafts.landing_username = slot.username.clone();
+        self.drafts.landing_password.clear();
+        self.drafts.landing_clear_password = false;
+        self.drafts.landing_udp = slot.udp;
+
+        let name = self.drafts.landing_name.clone();
+        let server = self.drafts.landing_server.clone();
+        let port = self.drafts.landing_port.clone();
+        let username = self.drafts.landing_username.clone();
+        self.inputs
+            .landing_name
+            .update(cx, |i, cx| i.set_text_silent(&name, cx));
+        self.inputs
+            .landing_server
+            .update(cx, |i, cx| i.set_text_silent(&server, cx));
+        self.inputs
+            .landing_port
+            .update(cx, |i, cx| i.set_text_silent(&port, cx));
+        self.inputs
+            .landing_username
+            .update(cx, |i, cx| i.set_text_silent(&username, cx));
+        self.inputs
+            .landing_password
+            .update(cx, |i, cx| i.set_text_silent("", cx));
+    }
+
+    fn clear_landing_password_input(&mut self, cx: &mut Context<Self>) {
+        self.drafts.landing_password.clear();
+        self.drafts.landing_clear_password = false;
+        self.landing_dirty = false;
+        self.inputs
+            .landing_password
+            .update(cx, |i, cx| i.set_text_silent("", cx));
+    }
+
+    pub fn select_landing_slot(&mut self, index: usize, cx: &mut Context<Self>) {
+        let clamped = index.min(4);
+        self.drafts.landing_slot_index = clamped;
+        let slot_codes = ["A", "B", "C", "D", "E"];
+        let slot_pub = self
+            .snapshot
+            .as_ref()
+            .and_then(|s| s.mihomo.landing_slots.get(clamped).cloned())
+            .unwrap_or_else(|| crate::protocol::LandingSlotPublic {
+                slot: slot_codes[clamped].into(),
+                group: format!("链式落地{}", slot_codes[clamped]),
+                name: format!("落地{}", slot_codes[clamped]),
+                enabled: false,
+                server: String::new(),
+                port: 443,
+                username: String::new(),
+                has_password: false,
+                udp: true,
+            });
+        self.hydrate_landing_inputs_from_slot(&slot_pub, cx);
+        self.landing_initialized = true;
+        self.landing_dirty = false;
+        cx.notify();
+    }
+
+    pub fn reset_landing_slot_drafts(&mut self, cx: &mut Context<Self>) {
+        let idx = self.drafts.landing_slot_index;
+        self.select_landing_slot(idx, cx);
+        self.set_toast("已撤销当前落地槽位未保存的改动", true, cx);
+    }
+
+    pub fn save_landing_slot_from_drafts(&mut self, cx: &mut Context<Self>) {
+        let slot_codes = ["A", "B", "C", "D", "E"];
+        let idx = self.drafts.landing_slot_index.min(4);
+        let code = slot_codes[idx].to_string();
+        let port_raw = self.drafts.landing_port.trim();
+        let port: u16 = if port_raw.is_empty() {
+            443
+        } else {
+            match port_raw.parse::<u16>() {
+                Ok(p) if p > 0 => p,
+                _ => {
+                    self.set_toast("SOCKS5 端口号必须为 1~65535 之间的整数", false, cx);
+                    return;
+                }
+            }
+        };
+        let pwd_raw = self.drafts.landing_password.trim().to_string();
+        let input = LandingSlotInput {
+            slot: code.clone(),
+            name: self.drafts.landing_name.trim().to_string(),
+            enabled: self.drafts.landing_enabled,
+            server: self.drafts.landing_server.trim().to_string(),
+            port,
+            username: self.drafts.landing_username.trim().to_string(),
+            password: (!pwd_raw.is_empty()).then_some(pwd_raw),
+            clear_password: self.drafts.landing_clear_password,
+            udp: self.drafts.landing_udp,
+        };
+        self.send_request_inner(
+            PipeRequest::SaveBettboxLandingSlot { slot: input },
+            RequestOptions {
+                ok_msg: Some(format!(
+                    "已加密保存链式落地槽位 {code}，点击生成脚本即可同步到 Bettbox"
+                )),
+                explicit_scope: Some(ActionScope::SaveLandingSlot),
+                clear_landing_password_on_ok: true,
+                ..RequestOptions::default()
+            },
+            cx,
+        );
     }
 
     fn base_config_for_patch(&self) -> Option<Config> {
@@ -2937,6 +3770,7 @@ impl Render for HudWindowView {
             let action_label: Option<&'static str> = toast_action.as_ref().map(|act| match act {
                 ToastAction::OpenExplorerPath(_) => "打开目录",
                 ToastAction::JumpAntigravityRepair => "去热修复 →",
+                ToastAction::JumpBettboxConnector => "去同步脚本 →",
                 ToastAction::RearmNow => "立即布防",
                 ToastAction::JumpBreaker => "去解封 →",
                 ToastAction::CopyText { label, .. } => *label,
@@ -2974,6 +3808,17 @@ impl Render for HudWindowView {
                                             c.toast = None;
                                             c.toast_action = None;
                                             c.env_tab = EnvSubTab::Antigravity;
+                                            c.set_nav(NavSection::Environment, cx);
+                                            c.hud_window = None;
+                                        });
+                                        open_console_window(ctrl_act_pill.clone(), cx);
+                                        window.remove_window();
+                                    }
+                                    ToastAction::JumpBettboxConnector => {
+                                        ctrl_act_pill.update(cx, |c, cx| {
+                                            c.toast = None;
+                                            c.toast_action = None;
+                                            c.env_tab = EnvSubTab::Bettbox;
                                             c.set_nav(NavSection::Environment, cx);
                                             c.hud_window = None;
                                         });
@@ -3186,6 +4031,7 @@ pub struct ConsoleWindowView {
     last_toast: Option<(String, bool, Option<ToastAction>)>,
     policy_presence: PresenceSpring,
     theme_presence: PresenceSpring,
+    advisory_presence: PresenceSpring,
     _obs_sub: gpui::Subscription,
     _app_sub: gpui::Subscription,
 }
@@ -3245,6 +4091,7 @@ impl ConsoleWindowView {
             last_toast: None,
             policy_presence: PresenceSpring::new(false),
             theme_presence: PresenceSpring::new(false),
+            advisory_presence: PresenceSpring::new(false),
             _obs_sub,
             _app_sub,
         }
@@ -3291,6 +4138,9 @@ impl ConsoleWindowView {
                 if !c.onboarding_submitting {
                     c.skip_onboarding(cx);
                 }
+            } else if c.advisory_menu_open {
+                c.advisory_menu_open = false;
+                cx.notify();
             } else if c.policy_menu_open {
                 c.policy_menu_open = false;
                 cx.notify();
@@ -3428,6 +4278,7 @@ impl Render for ConsoleWindowView {
             show_plugins,
             policy_menu_open,
             theme_menu_open,
+            advisory_menu_open,
             snapshot_opt,
             toast,
             toast_action,
@@ -3447,6 +4298,7 @@ impl Render for ConsoleWindowView {
                 c.show_plugins_modal,
                 c.policy_menu_open,
                 c.theme_menu_open,
+                c.advisory_menu_open,
                 c.snapshot.clone(),
                 c.toast.clone(),
                 c.toast_action.clone(),
@@ -3512,6 +4364,8 @@ impl Render for ConsoleWindowView {
         self.policy_presence
             .set_open(policy_menu_open, reduce_motion);
         self.theme_presence.set_open(theme_menu_open, reduce_motion);
+        self.advisory_presence
+            .set_open(advisory_menu_open, reduce_motion);
 
         let mut animating = self.dock_indicator.tick(now);
         animating |= self.page_transition.tick(now);
@@ -3521,6 +4375,7 @@ impl Render for ConsoleWindowView {
         animating |= self.toast_presence.tick(now, spring_sheet());
         animating |= self.policy_presence.tick(now, spring_sheet());
         animating |= self.theme_presence.tick(now, spring_sheet());
+        animating |= self.advisory_presence.tick(now, spring_sheet());
         if !self.toast_presence.is_mounted() {
             self.last_toast = None;
         }
@@ -3534,6 +4389,12 @@ impl Render for ConsoleWindowView {
             s.config.require_antigravity_proxy
                 && s.antigravity_proxy.installed
                 && !s.antigravity_proxy.is_ready_for_launch()
+        });
+        let bb_warn = snapshot_opt.as_ref().is_some_and(|s| {
+            s.config.bettbox_enabled
+                && (s.mihomo.script_sync_needed
+                    || !s.mihomo.available
+                    || s.mihomo.find_process_mode.eq_ignore_ascii_case("off"))
         });
         let has_any_update = snapshot_opt.as_ref().is_some_and(|s| {
             [
@@ -3571,6 +4432,7 @@ impl Render for ConsoleWindowView {
                 targets_alert: tripped,
                 targets_dirty,
                 env_alert: tripped || ag_issue,
+                env_warn: bb_warn,
                 has_update: has_any_update,
             },
             p,
@@ -3721,6 +4583,16 @@ impl Render for ConsoleWindowView {
                 cx,
             ));
         }
+        if self.advisory_presence.is_mounted() {
+            root = root.child(render_advisory_popover_overlay(
+                ctrl_entity.clone(),
+                self.advisory_presence.progress(),
+                self.advisory_presence.raw_progress(),
+                self.advisory_presence.is_open(),
+                p,
+                cx,
+            ));
+        }
         if show_plugins {
             root = root.child(views::plugins_modal::render_plugins_modal(
                 ctrl_entity.clone(),
@@ -3859,6 +4731,7 @@ impl Render for ConsoleWindowView {
                     other => {
                         let lbl: &'static str = match &other {
                             ToastAction::JumpAntigravityRepair => "去热修复 →",
+                            ToastAction::JumpBettboxConnector => "去同步脚本 →",
                             ToastAction::RearmNow => "立即布防",
                             ToastAction::JumpBreaker => "去解封 →",
                             ToastAction::CopyText { label, .. } => label,
@@ -3889,6 +4762,12 @@ impl Render for ConsoleWindowView {
                                                 c.toast = None;
                                                 c.toast_action = None;
                                                 c.env_tab = EnvSubTab::Antigravity;
+                                                c.set_nav(NavSection::Environment, cx);
+                                            }
+                                            ToastAction::JumpBettboxConnector => {
+                                                c.toast = None;
+                                                c.toast_action = None;
+                                                c.env_tab = EnvSubTab::Bettbox;
                                                 c.set_nav(NavSection::Environment, cx);
                                             }
                                             ToastAction::RearmNow => {
@@ -3991,6 +4870,12 @@ fn render_ceramic_header(
     let (preset_name, _) = policy_preset_display(current_preset);
     let policy_open = ctrl_r.policy_menu_open;
     let theme_menu_open = ctrl_r.theme_menu_open;
+    let advisory_open = ctrl_r.advisory_menu_open;
+    let advisory_count = ctrl_r
+        .snapshot
+        .as_ref()
+        .map(|s| collect_advisories(s).len())
+        .unwrap_or(0);
     let privacy_mask = ctrl_r.privacy_mask;
     let hud_open = ctrl_r.hud_window.is_some();
     let theme_style = ctrl_r.theme_style;
@@ -4000,6 +4885,7 @@ fn render_ceramic_header(
     let ctrl_pol = ctrl.clone();
     let ctrl_onb = ctrl.clone();
     let ctrl_reconn = ctrl.clone();
+    let ctrl_adv = ctrl.clone();
     let ctrl_priv = ctrl.clone();
     let ctrl_hud = ctrl.clone();
     let ctrl_theme = ctrl.clone();
@@ -4101,6 +4987,7 @@ fn render_ceramic_header(
                         ctrl_pol.update(cx, |c, cx| {
                             c.policy_menu_open = !c.policy_menu_open;
                             c.theme_menu_open = false;
+                            c.advisory_menu_open = false;
                             c.open_region_picker_for = None;
                             cx.notify();
                         });
@@ -4205,12 +5092,96 @@ fn render_ceramic_header(
     header = header
         .child(left_group)
         .child(center_area)
-        // Right utility chips + multi-theme popover pill + calm window controls
+        // Right utility chips + smart advisory pusher + multi-theme popover pill + calm window controls
         .child(
             div()
                 .flex()
                 .items_center()
                 .gap(px(6.))
+                .child(
+                    div()
+                        .id("header-advisory-toggle")
+                        .flex()
+                        .items_center()
+                        .gap(px(5.5))
+                        .h(px(28.))
+                        .px(px(10.))
+                        .rounded(px(999.))
+                        .bg(if advisory_count > 0 {
+                            rgba(p.badge_warn.bg)
+                        } else if advisory_open {
+                            rgb(p.accent_soft_bg)
+                        } else {
+                            rgb(p.card_bg)
+                        })
+                        .border_1()
+                        .border_color(if advisory_open {
+                            rgb(p.primary_btn_bg)
+                        } else if advisory_count > 0 {
+                            rgba(p.hero_disarmed.border)
+                        } else {
+                            rgb(p.card_border)
+                        })
+                        .cursor_pointer()
+                        .hover(move |s| {
+                            if advisory_count > 0 {
+                                s.opacity(0.90)
+                            } else {
+                                s.bg(rgb(hover_tile))
+                            }
+                        })
+                        .active(|s| s.opacity(0.86))
+                        .text_size(px(11.5))
+                        .font_weight(if advisory_count > 0 {
+                            gpui::FontWeight::SEMIBOLD
+                        } else {
+                            gpui::FontWeight::MEDIUM
+                        })
+                        .text_color(rgb(if advisory_count > 0 {
+                            p.badge_warn.text
+                        } else if advisory_open {
+                            p.accent_soft_text
+                        } else {
+                            p.text_secondary
+                        }))
+                        .when(advisory_count > 0, |b| {
+                            b.child(pulse_status_dot(
+                                "header-adv-pulse",
+                                p.badge_warn.dot,
+                                6.0,
+                                true,
+                            ))
+                        })
+                        .child(ui_icon(
+                            "icons/ui/bell.svg",
+                            12.5,
+                            if advisory_count > 0 {
+                                p.badge_warn.text
+                            } else if advisory_open {
+                                p.accent_soft_text
+                            } else {
+                                p.text_secondary
+                            },
+                        ))
+                        .child(if advisory_count > 0 {
+                            format!("消息推送 ({advisory_count})")
+                        } else {
+                            "消息".to_string()
+                        })
+                        .on_mouse_up(
+                            MouseButton::Left,
+                            cx.listener(move |_, _, _, cx| {
+                                cx.stop_propagation();
+                                ctrl_adv.update(cx, |c, cx| {
+                                    c.advisory_menu_open = !c.advisory_menu_open;
+                                    c.policy_menu_open = false;
+                                    c.theme_menu_open = false;
+                                    c.open_region_picker_for = None;
+                                    cx.notify();
+                                });
+                            }),
+                        ),
+                )
                 .child(
                     div()
                         .id("privacy-mask-toggle")
@@ -4356,6 +5327,7 @@ fn render_ceramic_header(
                                 ctrl_theme.update(cx, |c, cx| {
                                     c.theme_menu_open = !c.theme_menu_open;
                                     c.policy_menu_open = false;
+                                    c.advisory_menu_open = false;
                                     c.open_region_picker_for = None;
                                     cx.notify();
                                 });
@@ -4805,6 +5777,284 @@ fn render_theme_popover_overlay(
         )
 }
 
+fn render_advisory_popover_overlay(
+    ctrl: Entity<AppController>,
+    progress: f32,
+    raw_progress: f32,
+    interactive: bool,
+    p: &'static ThemePalette,
+    cx: &mut Context<ConsoleWindowView>,
+) -> gpui::Stateful<gpui::Div> {
+    let (advisories, connected, is_exporting, is_fixing_proc, is_repairing_ag, is_syncing_sh) = {
+        let r = ctrl.read(cx);
+        let list = r
+            .snapshot
+            .as_ref()
+            .map(|s| collect_advisories(s))
+            .unwrap_or_default();
+        (
+            list,
+            r.connected,
+            r.is_scope_busy(&ActionScope::ExportBettboxOverride),
+            r.is_scope_busy(&ActionScope::FixBettboxProc),
+            r.is_scope_busy(&ActionScope::RepairAntigravity),
+            r.is_scope_busy(&ActionScope::SyncLeakShield),
+        )
+    };
+
+    let dy = (1.0 - raw_progress) * 10.0;
+    let ctrl_close = ctrl.clone();
+    let hover_close = p.sidebar_hover_bg;
+
+    let body = if advisories.is_empty() {
+        div()
+            .flex()
+            .items_center()
+            .gap(px(9.))
+            .p(px(11.))
+            .rounded(px(10.))
+            .bg(rgb(p.inset_bg))
+            .border_1()
+            .border_color(rgb(p.card_border))
+            .child(pulse_status_dot(
+                "adv-all-clear-dot",
+                p.badge_pass.dot,
+                6.5,
+                false,
+            ))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(px(0.))
+                    .text_size(px(11.5))
+                    .line_height(px(16.))
+                    .text_color(rgb(p.text_secondary))
+                    .child("当前所有防护策略、Bettbox 覆写脚本与网络环境均已同步就绪，暂无待处理提醒。"),
+            )
+            .into_any_element()
+    } else {
+        let cards = advisories.iter().map(|item| {
+            let is_busy = match item.primary_action {
+                AdvisoryAction::ExportBettboxScript => is_exporting,
+                AdvisoryAction::FixBettboxProc => is_fixing_proc,
+                AdvisoryAction::RepairAntigravity => is_repairing_ag,
+                AdvisoryAction::SyncShield => is_syncing_sh,
+                _ => false,
+            };
+            let primary_act = item.primary_action.clone();
+            let locate_act = item.locate_action.clone();
+            let ctrl_pri = ctrl.clone();
+            let ctrl_loc = ctrl.clone();
+
+            let mut actions_row = div()
+                .flex()
+                .items_center()
+                .justify_end()
+                .gap(px(6.))
+                .pt(px(2.));
+
+            if let (Some(loc_lbl), Some(loc_action)) = (item.locate_label, locate_act) {
+                actions_row = actions_row.child(
+                    action_button(
+                        gpui::ElementId::Name(format!("adv-loc-{}", item.id).into()),
+                        loc_lbl,
+                        ButtonKind::Secondary,
+                        interactive,
+                        p,
+                    )
+                    .h(px(26.))
+                    .px(px(9.5))
+                    .text_size(px(11.))
+                    .when(interactive, |b| {
+                        b.on_mouse_up(
+                            MouseButton::Left,
+                            cx.listener(move |_, _, _, cx| {
+                                cx.stop_propagation();
+                                let a = loc_action.clone();
+                                ctrl_loc.update(cx, |c, cx| c.run_advisory_action(a, cx));
+                            }),
+                        )
+                    }),
+                );
+            }
+
+            actions_row = actions_row.child(
+                spinning_action_button(
+                    gpui::ElementId::Name(format!("adv-pri-{}", item.id).into()),
+                    "icons/ui/refresh.svg",
+                    if is_busy {
+                        "执行中…"
+                    } else {
+                        item.primary_label
+                    },
+                    ButtonKind::Primary,
+                    interactive && connected && !is_busy,
+                    is_busy,
+                    p,
+                )
+                .h(px(26.))
+                .px(px(10.5))
+                .text_size(px(11.))
+                .when(interactive && connected && !is_busy, |b| {
+                    b.on_mouse_up(
+                        MouseButton::Left,
+                        cx.listener(move |_, _, _, cx| {
+                            cx.stop_propagation();
+                            let a = primary_act.clone();
+                            ctrl_pri.update(cx, |c, cx| c.run_advisory_action(a, cx));
+                        }),
+                    )
+                }),
+            );
+
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(5.))
+                .p(px(10.5))
+                .rounded(px(10.5))
+                .bg(rgb(p.inset_bg))
+                .border_1()
+                .border_color(if item.tone == BadgeTone::Fail {
+                    rgba(p.hero_tripped.border)
+                } else {
+                    rgba(p.hero_disarmed.border)
+                })
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(8.))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(6.5))
+                                .flex_1()
+                                .min_w(px(0.))
+                                .child(pulse_status_dot(
+                                    gpui::ElementId::Name(format!("adv-dot-{}", item.id).into()),
+                                    if item.tone == BadgeTone::Fail {
+                                        p.badge_fail.dot
+                                    } else {
+                                        p.badge_warn.dot
+                                    },
+                                    6.5,
+                                    true,
+                                ))
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w(px(0.))
+                                        .text_size(px(12.))
+                                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                                        .text_color(rgb(p.text_primary))
+                                        .child(item.title.clone()),
+                                ),
+                        )
+                        .child(tone_tag(item.tag, item.tone, p)),
+                )
+                .child(
+                    div()
+                        .text_size(px(11.))
+                        .line_height(px(15.5))
+                        .text_color(rgb(p.text_secondary))
+                        .child(item.detail.clone()),
+                )
+                .child(actions_row)
+        });
+
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(7.))
+            .children(cards)
+            .into_any_element()
+    };
+
+    div()
+        .id("advisory-popover-overlay")
+        .absolute()
+        .top(px(HEADER_HEIGHT + 18.0 - dy))
+        .right(px(68.))
+        .occlude()
+        .child(
+            div()
+                .w(px(408.))
+                .p(px(12.))
+                .gap(px(8.))
+                .opacity(progress)
+                .flex()
+                .flex_col()
+                .rounded(px(14.))
+                .bg(rgb(p.card_bg))
+                .border_1()
+                .border_color(rgb(p.line_strong))
+                .shadow(float_shadow(p))
+                .on_mouse_up(MouseButton::Left, |_, _, cx| {
+                    cx.stop_propagation();
+                })
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(8.))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(7.))
+                                .child(ui_icon("icons/ui/bell.svg", 13.0, p.text_primary))
+                                .child(
+                                    div()
+                                        .text_size(px(12.5))
+                                        .font_weight(gpui::FontWeight::BOLD)
+                                        .text_color(rgb(p.text_primary))
+                                        .child("智能消息推送器"),
+                                )
+                                .child(tone_tag(
+                                    if advisories.is_empty() {
+                                        "全部就绪".to_string()
+                                    } else {
+                                        format!("{} 项重要提醒", advisories.len())
+                                    },
+                                    if advisories.is_empty() {
+                                        BadgeTone::Pass
+                                    } else {
+                                        BadgeTone::Warn
+                                    },
+                                    p,
+                                )),
+                        )
+                        .child(
+                            div()
+                                .id("adv-popover-close")
+                                .px(px(7.5))
+                                .py(px(2.5))
+                                .rounded(px(6.5))
+                                .cursor_pointer()
+                                .text_size(px(11.))
+                                .text_color(rgb(p.text_muted))
+                                .hover(move |s| s.bg(rgb(hover_close)))
+                                .child("稍后处理")
+                                .on_mouse_up(
+                                    MouseButton::Left,
+                                    cx.listener(move |_, _, _, cx| {
+                                        cx.stop_propagation();
+                                        ctrl_close.update(cx, |c, cx| {
+                                            c.advisory_menu_open = false;
+                                            cx.notify();
+                                        });
+                                    }),
+                                ),
+                        ),
+                )
+                .child(body),
+        )
+}
+
 struct DockRenderState {
     active_nav: NavSection,
     active_nav_idx: usize,
@@ -4814,6 +6064,7 @@ struct DockRenderState {
     targets_alert: bool,
     targets_dirty: bool,
     env_alert: bool,
+    env_warn: bool,
     has_update: bool,
 }
 
@@ -4832,11 +6083,19 @@ fn render_ceramic_dock(
         targets_alert,
         targets_dirty,
         env_alert,
+        env_warn,
         has_update,
     } = st;
     let target_dot = if targets_alert {
         Some(p.badge_fail.dot)
     } else if targets_dirty {
+        Some(p.badge_warn.dot)
+    } else {
+        None
+    };
+    let env_dot = if env_alert {
+        Some(p.badge_fail.dot)
+    } else if env_warn {
         Some(p.badge_warn.dot)
     } else {
         None
@@ -4855,7 +6114,7 @@ fn render_ceramic_dock(
             NavSection::Environment,
             "防漏",
             "icons/ui/radar.svg",
-            env_alert.then_some(p.badge_fail.dot),
+            env_dot,
         ),
         (NavSection::Audit, "审计", "icons/ui/clock.svg", None),
         (
@@ -5048,7 +6307,12 @@ fn win_ctrl_btn(
 /// Launches the GPUI desktop application + Win32 tray loop.
 pub fn run(args: LaunchArgs) {
     let is_demo = matches!(args.endpoint, TransportEndpoint::Demo(_));
-    let _single_instance_guard = if !is_demo {
+    // 使用非默认 --pipe 时说明是独立隔离联调实例，跳过全局单实例互斥锁以便与现有托盘共存
+    let is_custom_pipe = matches!(
+        &args.endpoint,
+        TransportEndpoint::Pipe(pipe) if !pipe.eq_ignore_ascii_case(DEFAULT_PIPE_NAME)
+    );
+    let _single_instance_guard = if !is_demo && !is_custom_pipe {
         match acquire_single_instance() {
             SingleInstanceOutcome::Acquired(guard) => {
                 if signal_existing_tray_instance(false, args.start_hud, args.start_in_tray) {
@@ -5069,7 +6333,7 @@ pub fn run(args: LaunchArgs) {
             }
         }
     } else {
-        if signal_existing_tray_instance(true, args.start_hud, args.start_in_tray) {
+        if is_demo && signal_existing_tray_instance(true, args.start_hud, args.start_in_tray) {
             return;
         }
         None

@@ -768,11 +768,53 @@ pub struct ComponentUpdateStatus {
     pub note: String,
 }
 
+/// Display label used when a custom/forked build has explicitly unbound remote GitHub updates.
+pub const CUSTOM_UNBOUND_REPO_LABEL: &str = "定制版（未绑定远程仓库）";
+/// Default GitHub `<owner>/<repo>` for this ClaudeGuard × Bettbox edition.
+pub const DEFAULT_FORK_SELF_UPDATE_REPO: &str = "aquafeeel/ClaudeGuard-Bettbox";
+/// Config sentinel persisted when the user explicitly unbinds remote update checks.
+pub const UNBOUND_SELF_UPDATE_SENTINEL: &str = "none";
+
+/// Validates and normalizes a GitHub repository input (`owner/repo` or `https://github.com/owner/repo/...`).
+pub fn normalize_github_repo_slug(raw: &str) -> Option<String> {
+    let mut s = raw.trim();
+    if s.is_empty() || s == CUSTOM_UNBOUND_REPO_LABEL {
+        return None;
+    }
+    for prefix in ["https://github.com/", "http://github.com/", "github.com/"] {
+        if s.len() >= prefix.len() && s[..prefix.len()].eq_ignore_ascii_case(prefix) {
+            s = &s[prefix.len()..];
+            break;
+        }
+    }
+    let s = s.split(['?', '#']).next().unwrap_or("").trim_matches('/');
+    let mut segs = s.split('/');
+    let owner = segs.next()?.trim();
+    let repo_raw = segs.next()?.trim();
+    let repo = repo_raw.strip_suffix(".git").unwrap_or(repo_raw).trim();
+    let valid_seg = |part: &str| {
+        !part.is_empty()
+            && part != "."
+            && part != ".."
+            && part
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+    };
+    if valid_seg(owner) && valid_seg(repo) {
+        Some(format!("{owner}/{repo}"))
+    } else {
+        None
+    }
+}
+
 fn default_claudeguard_update_status() -> ComponentUpdateStatus {
+    let repo = option_env!("CG_SELF_UPDATE_REPO")
+        .and_then(normalize_github_repo_slug)
+        .unwrap_or_else(|| DEFAULT_FORK_SELF_UPDATE_REPO.into());
     ComponentUpdateStatus {
         id: "claudeguard".into(),
         name: "ClaudeGuard 主程序".into(),
-        repo: "daha1216/ClaudeGuard".into(),
+        repo,
         installed_version: Some(env!("CARGO_PKG_VERSION").into()),
         ..ComponentUpdateStatus::default()
     }
@@ -955,6 +997,92 @@ pub struct MihomoNodeInfo {
     pub delay_ms: Option<u32>,
 }
 
+/// Public (password-free) view of a configured Bettbox chained landing slot (`A`..=`E`).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LandingSlotPublic {
+    #[serde(default)]
+    pub slot: String,
+    #[serde(default)]
+    pub group: String,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default)]
+    pub server: String,
+    #[serde(default)]
+    pub port: u16,
+    #[serde(default)]
+    pub username: String,
+    #[serde(default)]
+    pub has_password: bool,
+    #[serde(default = "default_true")]
+    pub udp: bool,
+}
+
+impl LandingSlotPublic {
+    /// Returns true if this slot is enabled and has non-placeholder server/port values.
+    pub fn is_active_configured(&self) -> bool {
+        let srv = self.server.trim();
+        let srv_low = srv.to_ascii_lowercase();
+        let usr = self.username.trim();
+        self.enabled
+            && !self.name.trim().is_empty()
+            && !srv.is_empty()
+            && srv != "127.0.0.1"
+            && srv != "0.0.0.0"
+            && srv != "::1"
+            && srv_low != "localhost"
+            && srv_low != "replace_me"
+            && srv_low != "example.com"
+            && srv != "你的ip"
+            && srv != "你的IP"
+            && self.port > 0
+            && !usr.eq_ignore_ascii_case("REPLACE_ME")
+    }
+}
+
+/// Write payload submitted by GUI/CLI to update a single Bettbox landing slot (`A`..=`E`).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LandingSlotInput {
+    pub slot: String,
+    pub name: String,
+    pub enabled: bool,
+    pub server: String,
+    pub port: u16,
+    pub username: String,
+    #[serde(default)]
+    pub password: Option<String>,
+    #[serde(default)]
+    pub clear_password: bool,
+    #[serde(default = "default_true")]
+    pub udp: bool,
+}
+
+/// Live upstream dialer topology when the active AI group routes through a chained landing slot.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LandingChainTopology {
+    #[serde(default)]
+    pub slot: String,
+    #[serde(default)]
+    pub landing_node: String,
+    #[serde(default)]
+    pub chain_group: String,
+    #[serde(default)]
+    pub region_slot_group: String,
+    #[serde(default)]
+    pub relay_selector_group: String,
+    #[serde(default)]
+    pub relay_node: String,
+    #[serde(default)]
+    pub relay_delay_ms: Option<u32>,
+    #[serde(default)]
+    pub relay_candidates: Vec<MihomoNodeInfo>,
+}
+
 /// Live local Mihomo / Clash External Controller discovery & active node state.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -973,6 +1101,34 @@ pub struct MihomoStatus {
     pub active_delay_ms: Option<u32>,
     #[serde(default)]
     pub candidates: Vec<MihomoNodeInfo>,
+    #[serde(default)]
+    pub groups: Vec<String>,
+    #[serde(default)]
+    pub mixed_port: Option<u16>,
+    #[serde(default)]
+    pub tun_enabled: bool,
+    #[serde(default)]
+    pub find_process_mode: String,
+    #[serde(default)]
+    pub source_kind: String,
+    #[serde(default)]
+    pub has_custom_secret: bool,
+    #[serde(default)]
+    pub direct_leaks_closed: u64,
+    #[serde(default)]
+    pub auto_failovers: u64,
+    #[serde(default)]
+    pub relay_failovers: u64,
+    #[serde(default)]
+    pub landing_failovers: u64,
+    #[serde(default)]
+    pub landing_slots: Vec<LandingSlotPublic>,
+    #[serde(default)]
+    pub active_chain: Option<LandingChainTopology>,
+    #[serde(default)]
+    pub script_sync_needed: bool,
+    #[serde(default)]
+    pub script_sync_reason: String,
     #[serde(default)]
     pub note: String,
 }
@@ -1746,7 +1902,17 @@ mod tests {
 
         let mut summary = UpdateSummary::default();
         assert_eq!(summary.claudeguard.id, "claudeguard");
-        assert_eq!(summary.claudeguard.repo, "daha1216/ClaudeGuard");
+        assert_eq!(summary.claudeguard.repo, DEFAULT_FORK_SELF_UPDATE_REPO);
+        assert_eq!(
+            normalize_github_repo_slug("  https://github.com/myfork/ClaudeGuard.git "),
+            Some("myfork/ClaudeGuard".into())
+        );
+        assert_eq!(
+            normalize_github_repo_slug("https://github.com/myfork/ClaudeGuard/releases/tag/v1.0.0"),
+            Some("myfork/ClaudeGuard".into())
+        );
+        assert_eq!(normalize_github_repo_slug(CUSTOM_UNBOUND_REPO_LABEL), None);
+        assert_eq!(normalize_github_repo_slug("invalid-single-seg"), None);
         assert_eq!(
             summary.claudeguard.installed_version.as_deref(),
             Some(env!("CARGO_PKG_VERSION"))

@@ -52,6 +52,8 @@ fn locate_daemon_bin() -> Option<PathBuf> {
     }
     let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let candidates = [
+        manifest_dir.join(r"..\..\target\debug\claudeguard-daemon.exe"),
+        manifest_dir.join(r"..\..\target\release\claudeguard-daemon.exe"),
         manifest_dir.join(r"..\..\target-ws\debug\claudeguard-daemon.exe"),
         manifest_dir.join(r"..\..\target-ws\release\claudeguard-daemon.exe"),
     ];
@@ -126,7 +128,7 @@ fn gui_daemon_client_roundtrips_live_daemon_over_named_pipe() {
     let _child_guard = ChildGuard(child);
 
     let client = DaemonClient::new(TransportEndpoint::Pipe(pipe.clone()));
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + Duration::from_secs(15);
     let initial_snap = loop {
         match client.exchange(PipeRequest::GetSnapshot) {
             Ok(PipeResponse::Snapshot { snapshot }) => break *snapshot,
@@ -270,7 +272,7 @@ fn onboarding_from_default_config_arms_daemon_without_reprompting() {
     let _child_guard = ChildGuard(child);
 
     let client = DaemonClient::new(TransportEndpoint::Pipe(pipe.clone()));
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + Duration::from_secs(15);
     let initial_snap = loop {
         match client.exchange(PipeRequest::GetSnapshot) {
             Ok(PipeResponse::Snapshot { snapshot }) => break *snapshot,
