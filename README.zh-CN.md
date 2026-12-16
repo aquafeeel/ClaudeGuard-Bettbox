@@ -239,3 +239,7 @@ pwsh -NoProfile -ExecutionPolicy Bypass -File make-release.ps1
 
 - 核心引擎、守护服务、CLI 与 Windows 平台层（`cg-protocol`、`cg-core`、`cg-platform`、`cg-daemon`）：[MIT](LICENSE) © 2026 daha1216
 - 原生 GPUI 桌面界面（`crates/cg-gui`）：Apache-2.0
+
+## 单住宅 IP 严格保护增强
+
+严格模式支持首次异常隔离、隔离中复检及两轮完整检查后恢复，沿用现有飞书通知。启用步骤与首请求、回环代理等保证边界见 [严格保护说明](docs/strict-static-ip.md)。

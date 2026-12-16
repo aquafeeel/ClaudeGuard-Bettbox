@@ -1,5 +1,12 @@
 # 更新日志（CHANGELOG）
 
+## [Unreleased]
+
+- 严格静态 IP 策略首次异常即触发应用隔离，启动和唤醒先隔离再预检。
+- 严格模式采用 5 秒检查间隔、最多 5 秒单目标超时及不重试策略，禁用本工具自动切换节点，避免全局断网。
+- 隔离后核对应用规则与防火墙配置文件，连续两轮完整核验通过才恢复。隔离失败单独告警，故障及恢复事件沿用飞书通知。
+- 见 [严格保护说明](docs/strict-static-ip.md)，了解轮询窗口与回环代理等尚未验证的边界。
+
 本项目遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/) 的格式约定，版本号遵循 [语义化版本](https://semver.org/lang/zh-CN/)。
 
 日期为实际发布日期（UTC / UTC+8）。定制版发布记录见 [GitHub Releases](https://github.com/aquafeeel/ClaudeGuard-Bettbox/releases)。

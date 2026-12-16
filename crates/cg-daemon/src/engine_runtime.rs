@@ -457,15 +457,19 @@ const PROBE_JITTER_RETRY_DELAY: Duration = Duration::from_millis(350);
 /// Probe a single target over `route`, absorbing one transient proxy/TLS blip when the initial
 /// transport error occurs fast enough to retry inside the original timeout budget.
 /// Strictly reuses the exact same `ProbeRoute` (never falls back to direct).
-fn probe_target_with_jitter_retry(route: &ProbeRoute, target: &Target) -> ProbeResult {
-    let timeout = Duration::from_secs(target.timeout_secs.clamp(3, 60));
+fn probe_target_with_jitter_retry(
+    route: &ProbeRoute,
+    target: &Target,
+    strict: bool,
+) -> ProbeResult {
+    let timeout = Duration::from_secs(target.timeout_secs.clamp(3, if strict { 5 } else { 60 }));
     let started = Instant::now();
     let first = probe_http::probe_url(route, &target.anchor_url, timeout, anchors::MAX_BODY_BYTES);
     let resp = match first {
         Ok(resp) => Ok(resp),
         Err(first_err) => {
             let elapsed = started.elapsed();
-            if !matches!(route, ProbeRoute::Skip(_)) && elapsed < timeout / 2 {
+            if !strict && !matches!(route, ProbeRoute::Skip(_)) && elapsed < timeout / 2 {
                 std::thread::sleep(PROBE_JITTER_RETRY_DELAY);
                 let remaining = timeout
                     .saturating_sub(started.elapsed())
@@ -523,7 +527,11 @@ impl ProbeRunner for PlatformProbeRunner {
             for target in enabled {
                 let r = &route;
                 handles.push(scope.spawn(move || {
-                    let probe = probe_target_with_jitter_retry(r, target);
+                    let probe = probe_target_with_jitter_retry(
+                        r,
+                        target,
+                        cfg.strict_static_protection_active(),
+                    );
                     (target.id.clone(), probe)
                 }));
             }
@@ -987,6 +995,12 @@ impl RealEngineActor {
                 );
             }
         }
+        if actor.engine.lifecycle == Lifecycle::Armed
+            && actor.engine.config.strict_static_protection_active()
+            && actor.engine.protection == ProtectionState::Pending
+        {
+            actor.step_and_run(EngineEvent::Tick, now);
+        }
         let initial_snapshot = actor.build_snapshot(now);
 
         BootstrappedActor {
@@ -1170,7 +1184,10 @@ impl RealEngineActor {
         );
 
         // 1. Re-sync active app quarantine rules & WAL if currently isolated.
-        if self.engine.protection.is_isolated() && self.engine.config.quarantine_on_fail {
+        if self.engine.protection.is_isolated()
+            && (self.engine.config.quarantine_on_fail
+                || self.engine.config.strict_static_protection_active())
+        {
             let mut new_steps = Vec::new();
             let mut step_id = 1u32;
             for (agent_id, exes) in &changed_guarded {
@@ -1877,6 +1894,7 @@ impl RealEngineActor {
                         );
                     }
                     Err(PlatformError::Unsupported { detail, .. }) => {
+                        fw_all_ok = false;
                         receipt.push_item(
                             format!("firewall:{agent}"),
                             OperationStatus::Unsupported,
@@ -1996,7 +2014,10 @@ impl RealEngineActor {
         };
 
         let mut app_isolation_intact = true;
-        if self.engine.network_isolation_supported && self.engine.config.quarantine_on_fail {
+        if self.engine.network_isolation_supported
+            && (self.engine.config.quarantine_on_fail
+                || self.engine.config.strict_static_protection_active())
+        {
             let has_any_installed_exes = agents.iter().any(|a| {
                 !self
                     .driver
@@ -2004,11 +2025,31 @@ impl RealEngineActor {
                     .unwrap_or_default()
                     .is_empty()
             });
-            if has_any_installed_exes {
+            if has_any_installed_exes || self.engine.config.strict_static_protection_active() {
                 match self.driver.firewall().enumerate_rules("ClaudeGuard Block") {
                     Ok(rules) => {
                         let active = rules.iter().filter(|r| r.enabled).count();
                         app_isolation_intact = active > 0;
+                        if self.engine.config.strict_static_protection_active() {
+                            app_isolation_intact = active > 0
+                                && self.driver.firewall().profile_status().is_ok_and(|p| {
+                                    p.domain_enabled && p.private_enabled && p.public_enabled
+                                });
+                            for agent in agents {
+                                match self.driver.discover_agent_exes(agent) {
+                                    Ok(exes) => {
+                                        for spec in
+                                            firewall_com::agent_quarantine_specs(agent, &exes)
+                                        {
+                                            app_isolation_intact &= rules
+                                                .iter()
+                                                .any(|r| firewall_com::rule_matches_spec(r, &spec));
+                                        }
+                                    }
+                                    Err(_) => app_isolation_intact = false,
+                                }
+                            }
+                        }
                         receipt.push_item(
                             "verify_app_isolation",
                             if app_isolation_intact {
@@ -3788,6 +3829,7 @@ impl RealEngineActor {
             || self.engine.config.monitor_only
             || !self.engine.config.bettbox_enabled
             || !self.engine.config.bettbox_auto_failover
+            || self.engine.config.strict_static_protection_active()
             || !self.mihomo.available
             || self.mihomo.active_group.trim().is_empty()
         {
@@ -4501,6 +4543,7 @@ impl CoordinatorActor for RealEngineActor {
                 let accepted_round =
                     cfg_rev == self.engine.cfg_rev && runtime_epoch == self.engine.runtime_epoch;
                 if accepted_round
+                    && !self.engine.config.strict_static_protection_active()
                     && purpose != CheckPurpose::Launch
                     && !self.engine.is_tripped()
                     && self.in_wake_grace(now_secs)
@@ -6054,6 +6097,69 @@ mod tests {
             target.expect_regions = vec![region.into()];
         }
         cfg
+    }
+
+    #[test]
+    fn strict_bootstrap_holds_apps_before_initial_probe_and_requires_two_rounds() {
+        let dir = tempfile::tempdir().unwrap();
+        let driver = Arc::new(ControllableDriver::new());
+        let mut cfg = make_cfg("US");
+        cfg.preset = cg_protocol::PolicyPreset::StrictStaticIp;
+        cfg.quarantine_on_fail = false;
+        cfg.kill_on_fail = false;
+        cfg.kill_cli_on_fail = false;
+        for target in &mut cfg.targets {
+            if target.anchor_kind != cg_protocol::AnchorKind::Reachability {
+                target.expect_ips = vec!["198.51.100.98".into()];
+                target.expect_regions.clear();
+            }
+        }
+        ConfigStore::new(dir.path()).save_verified(&cfg).unwrap();
+        let (entered_tx, entered_rx) = mpsc::sync_channel(1);
+        let (release_tx, release_rx) = mpsc::sync_channel(4);
+        let runner = Arc::new(DelayedProbeRunner {
+            gate_tx: Some(Mutex::new(Some(entered_tx))),
+            release_rx: Some(Mutex::new(release_rx)),
+            pass: Arc::new(AtomicBool::new(true)),
+            ip_on_pass: "198.51.100.98".into(),
+        });
+        let recovery = Arc::new(PlatformRecoveryExecutor::new(driver.clone()));
+        let coord = boot_actor(dir.path(), driver.clone(), runner, recovery);
+        entered_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        let rules = driver.fw.enumerate_rules("ClaudeGuard Block").unwrap();
+        for spec in firewall_com::agent_quarantine_specs(
+            "claude",
+            &driver.discover_agent_exes("claude").unwrap(),
+        ) {
+            assert!(rules
+                .iter()
+                .any(|r| firewall_com::rule_matches_spec(r, &spec)));
+        }
+        assert_eq!(
+            coord.snapshot().protection,
+            ProtectionState::NetworkReadyAppHeld
+        );
+        release_tx.send(()).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !coord.snapshot().all_enabled_pass() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(coord.snapshot().all_enabled_pass());
+        assert_eq!(
+            coord.snapshot().protection,
+            ProtectionState::NetworkReadyAppHeld
+        );
+        release_tx.send(()).unwrap();
+        assert!(matches!(
+            coord.dispatch(PipeRequest::RecheckNow { target_id: None }),
+            PipeResponse::Ack { .. }
+        ));
+        assert_eq!(coord.snapshot().protection, ProtectionState::Monitoring);
+        assert!(driver
+            .fw
+            .enumerate_rules("ClaudeGuard Block")
+            .unwrap()
+            .is_empty());
     }
 
     #[test]

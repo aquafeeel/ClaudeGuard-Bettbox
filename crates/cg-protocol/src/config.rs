@@ -437,6 +437,11 @@ impl Config {
         self.targets.iter().filter(|t| t.enabled)
     }
 
+    /// Strict enforcement remains opt-in through the existing static-IP preset.
+    pub fn strict_static_protection_active(&self) -> bool {
+        self.preset == PolicyPreset::StrictStaticIp && !self.monitor_only
+    }
+
     pub fn target(&self, id: &str) -> Option<&Target> {
         self.targets.iter().find(|t| t.id == id)
     }
@@ -451,7 +456,11 @@ impl Config {
     }
 
     pub fn clamped_interval_secs(&self) -> u64 {
-        self.interval_secs.clamp(5, 3600)
+        if self.strict_static_protection_active() {
+            5
+        } else {
+            self.interval_secs.clamp(5, 3600)
+        }
     }
 }
 
@@ -476,6 +485,20 @@ pub fn clean_guarded_agents(raw: &[String]) -> Vec<String> {
 mod tests {
     use super::*;
     use crate::model::AnchorKind;
+
+    #[test]
+    fn strict_static_interval_only_overrides_active_enforcement() {
+        let mut cfg = Config {
+            preset: PolicyPreset::StrictStaticIp,
+            interval_secs: 120,
+            ..Default::default()
+        };
+        assert!(cfg.strict_static_protection_active());
+        assert_eq!(cfg.clamped_interval_secs(), 5);
+        cfg.monitor_only = true;
+        assert!(!cfg.strict_static_protection_active());
+        assert_eq!(cfg.clamped_interval_secs(), 120);
+    }
 
     #[test]
     fn proxy_url_brackets_raw_ipv6_and_preserves_bracketed_or_ipv4() {

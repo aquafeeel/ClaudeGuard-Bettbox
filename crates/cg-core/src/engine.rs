@@ -85,6 +85,8 @@ pub struct EngineState {
     pub target_statuses: Vec<TargetStatus>,
     /// Last verified compliant egress IP (normalized) per target id under the current `cfg_rev` / epoch.
     pub last_pass_ips: BTreeMap<String, String>,
+    /// Full successful rounds in the current recovery epoch. Partial rechecks never count.
+    pub strict_recovery_passes: u32,
     /// Dedup flag so IP-unchanged trip suppression notifies once per incident until recovered.
     pub ip_unchanged_hold_notified: bool,
     /// Dedup flag so `monitor_only` warns once per incident until recovered.
@@ -144,6 +146,7 @@ impl EngineState {
             checked_at: None,
             target_statuses,
             last_pass_ips: BTreeMap::new(),
+            strict_recovery_passes: 0,
             ip_unchanged_hold_notified: false,
             monitor_only_warn_notified: false,
             access: AccessEvidence {
@@ -754,6 +757,13 @@ impl GuardEngine {
                 requires_recheck: false,
             };
         }
+        if state.config.strict_static_protection_active() && state.strict_recovery_passes < 2 {
+            return LaunchDecision {
+                allowed: false,
+                reason: "严格静态 IP 模式尚未完成隔离后的两轮完整核验".into(),
+                requires_recheck: true,
+            };
+        }
         if state.checked_at.is_none() {
             return LaunchDecision {
                 allowed: false,
@@ -762,7 +772,7 @@ impl GuardEngine {
             };
         }
         if state.network_isolation_supported
-            && state.config.enforce_access_path
+            && (state.config.enforce_access_path || state.config.strict_static_protection_active())
             && !state.access.is_known()
         {
             return LaunchDecision {
@@ -926,6 +936,7 @@ fn next_tx_id(prefix: &str, epoch: u64, now_secs: u64) -> String {
 }
 
 fn clear_compliant_ip_baseline(state: &mut EngineState) {
+    state.strict_recovery_passes = 0;
     state.last_pass_ips.clear();
     state.ip_unchanged_hold_notified = false;
     state.monitor_only_warn_notified = false;
@@ -954,10 +965,7 @@ fn format_failing_reason(statuses: &[TargetStatus], access_uncovered: bool) -> S
         parts.push(format!("{} 经代理不可达", reach_names.join("、")));
     }
     if !unverified_names.is_empty() {
-        parts.push(format!(
-            "{} 连续无法核验住宅出口，已按安全策略隔离",
-            unverified_names.join("、")
-        ));
+        parts.push(format!("{} 无法核验出口", unverified_names.join("、")));
     }
     if !parts.is_empty() {
         parts.join("；")
@@ -984,7 +992,8 @@ fn egress_ip_unchanged_summary(
     access_uncovered: bool,
     access_unknown: bool,
 ) -> Option<String> {
-    if !state.config.suppress_trip_when_ip_unchanged
+    if state.config.strict_static_protection_active()
+        || !state.config.suppress_trip_when_ip_unchanged
         || access_uncovered
         || access_unknown
         || state.last_pass_ips.is_empty()
@@ -1108,6 +1117,27 @@ fn handle_start_round(
     now_secs: u64,
     cmds: &mut Vec<EffectCommand>,
 ) {
+    if state.lifecycle == Lifecycle::Armed
+        && state.config.strict_static_protection_active()
+        && !state.is_paused(now_secs)
+        && (state.protection == ProtectionState::Pending
+            || (state.protection == ProtectionState::Monitoring
+                && state.is_in_resume_grace(now_secs)))
+    {
+        begin_isolation(
+            state,
+            "严格静态 IP 启动预检：先建立应用隔离，再核验出口".into(),
+            Vec::new(),
+            now_secs,
+            cmds,
+        );
+        return;
+    }
+    if state.config.strict_static_protection_active()
+        && state.protection == ProtectionState::Isolating
+    {
+        return;
+    }
     if matches!(
         state.lifecycle,
         Lifecycle::Stopping | Lifecycle::Maintenance
@@ -1145,7 +1175,7 @@ fn handle_start_round(
         purpose,
         targets: state.config.targets.clone(),
         enforce_access_path: state.network_isolation_supported
-            && state.config.enforce_access_path
+            && (state.config.enforce_access_path || state.config.strict_static_protection_active())
             && state.lifecycle != Lifecycle::Unconfigured,
         skip_network_probes,
     });
@@ -1193,7 +1223,8 @@ fn handle_round_completed(
     let paused = state.is_paused(now_secs);
     let unconfigured = state.lifecycle == Lifecycle::Unconfigured;
     let armed = state.lifecycle == Lifecycle::Armed;
-    let access_enforced = state.network_isolation_supported && state.config.enforce_access_path;
+    let access_enforced = state.network_isolation_supported
+        && (state.config.enforce_access_path || state.config.strict_static_protection_active());
     let access_uncovered = access_enforced && access.is_uncovered();
     let access_unknown = access_enforced && access.is_unknown();
     let access_bad = access_uncovered || access_unknown;
@@ -1289,7 +1320,8 @@ fn handle_round_completed(
     if state.is_in_resume_grace(now_secs) && all_pass && !access_bad {
         state.resume_grace_until = None;
     }
-    let in_resume_grace = state.is_in_resume_grace(now_secs);
+    let strict = state.config.strict_static_protection_active();
+    let in_resume_grace = state.is_in_resume_grace(now_secs) && !strict;
 
     if state.network_isolation_supported && armed {
         let want_auto = !state.config.monitor_only
@@ -1347,6 +1379,26 @@ fn handle_round_completed(
     }
 
     state.target_statuses = next_statuses;
+    if strict && !all_pass {
+        state.strict_recovery_passes = 0;
+    }
+    if strict
+        && armed
+        && !paused
+        && !all_pass
+        && matches!(
+            state.protection,
+            ProtectionState::Pending | ProtectionState::Monitoring
+        )
+    {
+        let reason = if access_bad {
+            format!("严格静态 IP 接入路径未确认：{}", access.note)
+        } else {
+            format_failing_reason(&state.target_statuses, false)
+        };
+        begin_isolation(state, reason, failing_ids, now_secs, cmds);
+        return;
+    }
     if all_pass {
         state.ip_unchanged_hold_notified = false;
         state.monitor_only_warn_notified = false;
@@ -1402,7 +1454,12 @@ fn handle_round_completed(
 
     match state.protection {
         ProtectionState::NetworkReadyAppHeld => {
-            if all_pass || state.config.monitor_only {
+            if strict && all_pass {
+                state.strict_recovery_passes = state.strict_recovery_passes.saturating_add(1);
+            }
+            if (all_pass && (!strict || state.strict_recovery_passes >= 2))
+                || state.config.monitor_only
+            {
                 let tx_id = next_tx_id("flow-a-release", state.runtime_epoch, now_secs);
                 state.protection = ProtectionState::Recovering;
                 state.pending_tx = Some(PendingTransaction {
@@ -1415,6 +1472,8 @@ fn handle_round_completed(
                     tx_id,
                     runtime_epoch: state.runtime_epoch,
                 });
+            } else if strict && all_pass {
+                state.launch_error = "严格静态 IP 恢复核验第 1/2 轮通过，继续保持隔离".into();
             } else if !failing_ids.is_empty() || access_uncovered {
                 state.launch_error = fail_reason.clone();
                 if !paused
@@ -1544,7 +1603,8 @@ fn handle_target_rechecked(
 
     let paused = state.is_paused(now_secs);
     let armed = state.lifecycle == Lifecycle::Armed;
-    let access_enforced = state.network_isolation_supported && state.config.enforce_access_path;
+    let access_enforced = state.network_isolation_supported
+        && (state.config.enforce_access_path || state.config.strict_static_protection_active());
     let access_uncovered = access_enforced && access.is_uncovered();
     let access_unknown = access_enforced && access.is_unknown();
     let access_bad = access_uncovered || access_unknown;
@@ -1642,6 +1702,34 @@ fn handle_target_rechecked(
         return;
     }
 
+    if state.config.strict_static_protection_active() {
+        // A partial check can revoke access immediately, but cannot authorize release.
+        if slot.state != TargetState::Pass || access_bad {
+            state.strict_recovery_passes = 0;
+            if !paused
+                && matches!(
+                    state.protection,
+                    ProtectionState::Pending | ProtectionState::Monitoring
+                )
+            {
+                begin_isolation(
+                    state,
+                    format!(
+                        "严格静态 IP 单目标核验未通过 [{}]：{}",
+                        slot.name, slot.reason
+                    ),
+                    vec![slot.id.clone()],
+                    now_secs,
+                    cmds,
+                );
+            }
+        }
+        if state.protection == ProtectionState::NetworkReadyAppHeld {
+            state.launch_error = "严格静态 IP 模式需要两轮完整核验，单目标复检不解除隔离".into();
+            return;
+        }
+    }
+
     if state.protection == ProtectionState::NetworkReadyAppHeld {
         if all_pass || state.config.monitor_only {
             let tx_id = next_tx_id("flow-a-release", state.runtime_epoch, now_secs);
@@ -1720,6 +1808,7 @@ fn begin_isolation(
     cmds: &mut Vec<EffectCommand>,
 ) {
     clear_compliant_ip_baseline(state);
+    state.launch_error = reason.clone();
     state.runtime_epoch = state.runtime_epoch.saturating_add(1);
     let epoch = state.runtime_epoch;
     state.protection = ProtectionState::Isolating;
@@ -1731,21 +1820,22 @@ fn begin_isolation(
         started_at: now_secs,
     });
 
-    let cut_mode = if !state.network_isolation_supported {
-        CutMode::Off
-    } else if state.config.cut_mode != CutMode::Off && !state.global_cut_ready {
-        log_both(
-            state,
-            now_secs,
-            LogLevel::Warn,
-            "netcut",
-            "全局断网请求被阻止（D2 恢复执行器未就绪），降为仅应用级隔离",
-            cmds,
-        );
-        CutMode::Off
-    } else {
-        state.config.cut_mode
-    };
+    let cut_mode =
+        if !state.network_isolation_supported || state.config.strict_static_protection_active() {
+            CutMode::Off
+        } else if state.config.cut_mode != CutMode::Off && !state.global_cut_ready {
+            log_both(
+                state,
+                now_secs,
+                LogLevel::Warn,
+                "netcut",
+                "全局断网请求被阻止（D2 恢复执行器未就绪），降为仅应用级隔离",
+                cmds,
+            );
+            CutMode::Off
+        } else {
+            state.config.cut_mode
+        };
 
     log_both(
         state,
@@ -1755,6 +1845,11 @@ fn begin_isolation(
         format!("触发熔断（epoch={epoch}）：{reason}"),
         cmds,
     );
+    cmds.push(EffectCommand::Notify {
+        class: "trip".into(),
+        title: "ClaudeGuard 正在隔离应用".into(),
+        body: format!("{reason}。正在执行隔离，结果尚待核验。"),
+    });
 
     cmds.push(EffectCommand::ExecuteIsolation {
         tx_id,
@@ -1762,7 +1857,8 @@ fn begin_isolation(
         agents: state.config.guarded_agents.clone(),
         kill_on_fail: state.config.kill_on_fail,
         kill_cli_on_fail: state.config.kill_cli_on_fail,
-        quarantine_on_fail: state.network_isolation_supported && state.config.quarantine_on_fail,
+        quarantine_on_fail: state.network_isolation_supported
+            && (state.config.quarantine_on_fail || state.config.strict_static_protection_active()),
         cut_mode,
         reason,
         failing_ids,
@@ -1801,7 +1897,10 @@ fn handle_isolation_completed(
         .unwrap_or_default();
     state.last_receipt = Some(receipt.clone());
 
-    if receipt.status == OperationStatus::Verified {
+    if receipt.status == OperationStatus::Verified
+        && (!state.config.strict_static_protection_active()
+            || (state.network_isolation_supported && firewall_rules > 0))
+    {
         state.protection = if network_cut_applied != CutMode::Off {
             ProtectionState::GlobalCut
         } else {
@@ -1810,23 +1909,10 @@ fn handle_isolation_completed(
         let failing_ids: Vec<String> = state
             .target_statuses
             .iter()
-            .filter(|s| s.state == TargetState::Fail)
+            .filter(|s| matches!(s.state, TargetState::Fail | TargetState::Unverified))
             .map(|s| s.id.clone())
             .collect();
-        let reason = if failing_ids.is_empty() {
-            state.launch_error.clone()
-        } else {
-            format!(
-                "{} 出口不在白名单",
-                state
-                    .target_statuses
-                    .iter()
-                    .filter(|s| s.state == TargetState::Fail)
-                    .map(|s| s.name.as_str())
-                    .collect::<Vec<_>>()
-                    .join("、")
-            )
-        };
+        let reason = format_failing_reason(&state.target_statuses, state.access.is_uncovered());
         let (expected_summary, observed_summary) = build_trip_diff(state);
         state.tripped = Some(TripInfo {
             since: now_secs,
@@ -1861,6 +1947,10 @@ fn handle_isolation_completed(
             title: "ClaudeGuard 已熔断".into(),
             body: format!("{reason}，已隔离相关应用；确认出口正常后可恢复。"),
         });
+        if state.config.strict_static_protection_active() {
+            // Restore only the probe path while the verified application quarantine stays intact.
+            handle_recover_flow_a(state, now_secs, cmds);
+        }
     } else {
         state.protection = ProtectionState::Degraded;
         state.last_error = receipt
@@ -1878,6 +1968,11 @@ fn handle_isolation_completed(
             ),
             cmds,
         );
+        cmds.push(EffectCommand::Notify {
+            class: "trip".into(),
+            title: "ClaudeGuard 隔离核验失败".into(),
+            body: format!("无法确认应用已断网，请停止敏感操作。{}", state.last_error),
+        });
     }
 }
 
@@ -2079,6 +2174,7 @@ fn handle_pause(
 }
 
 fn handle_recover_flow_a(state: &mut EngineState, now_secs: u64, cmds: &mut Vec<EffectCommand>) {
+    state.strict_recovery_passes = 0;
     if state.lifecycle != Lifecycle::Armed {
         cmds.push(EffectCommand::RequestRejected {
             code: ErrorCode::IllegalState,
@@ -2798,10 +2894,10 @@ fn handle_leak_updated(
     state.leak = report.clone();
     if state.lifecycle == Lifecycle::Armed
         && !state.is_paused(now_secs)
-        && !state.is_in_resume_grace(now_secs)
+        && (!state.is_in_resume_grace(now_secs) || state.config.strict_static_protection_active())
         && !state.config.monitor_only
         && state.protection == ProtectionState::Monitoring
-        && state.config.leak_trip
+        && (state.config.leak_trip || state.config.strict_static_protection_active())
         && report.applicable
         && report.leaked()
     {
@@ -3081,6 +3177,185 @@ mod tests {
 
     fn verified_receipt(id: &str) -> OperationReceipt {
         OperationReceipt::new(id, OperationStatus::Verified)
+    }
+
+    fn strict_config() -> Config {
+        let mut cfg = armed_config();
+        cfg.preset = PolicyPreset::StrictStaticIp;
+        cfg.trip_threshold = 5;
+        cfg
+    }
+
+    fn strict_round(
+        state: EngineState,
+        access: AccessEvidence,
+        probes: Vec<(String, ProbeResult)>,
+        now: u64,
+    ) -> (EngineState, Vec<EffectCommand>) {
+        let event = EngineEvent::RoundCompleted {
+            cfg_rev: state.cfg_rev,
+            runtime_epoch: state.runtime_epoch,
+            purpose: CheckPurpose::Monitor,
+            access,
+            probes,
+        };
+        GuardEngine::step(state, event, now)
+    }
+
+    #[test]
+    fn strict_first_anomaly_ignores_debounce_stable_ip_and_wake_grace() {
+        for (access, probes) in [
+            (covered_access(), unverified_probes()),
+            (covered_access(), fail_probes()),
+            (uncovered_access(), pass_probes()),
+            (AccessEvidence::default(), pass_probes()),
+        ] {
+            let mut cfg = strict_config();
+            cfg.quarantine_on_fail = false;
+            cfg.cut_mode = CutMode::Firewall;
+            let state = EngineState::new(cfg, true, true, 100);
+            let (mut state, _) = strict_round(state, covered_access(), pass_probes(), 110);
+            state.notify_system_resumed(111);
+            let (state, cmds) = strict_round(state, access, probes, 112);
+            assert_eq!(state.protection, ProtectionState::Isolating);
+            assert!(cmds.iter().any(|cmd| matches!(
+                cmd,
+                EffectCommand::ExecuteIsolation {
+                    quarantine_on_fail: true,
+                    cut_mode: CutMode::Off,
+                    ..
+                }
+            )));
+            assert!(cmds.iter().any(|cmd| matches!(cmd,
+                EffectCommand::Notify { title, .. } if title == "ClaudeGuard 正在隔离应用"
+            )));
+        }
+    }
+
+    #[test]
+    fn strict_start_and_wake_hold_apps_before_probing() {
+        let state = EngineState::new(strict_config(), true, true, 100);
+        let (state, cmds) = GuardEngine::step(
+            state,
+            EngineEvent::StartRound {
+                purpose: CheckPurpose::Launch,
+            },
+            101,
+        );
+        assert_eq!(state.protection, ProtectionState::Isolating);
+        assert!(
+            !cmds
+                .iter()
+                .any(|cmd| matches!(cmd, EffectCommand::ResolveAccessAndProbe { .. }))
+        );
+        let state = EngineState::new(strict_config(), true, true, 100);
+        let (mut state, _) = strict_round(state, covered_access(), pass_probes(), 110);
+        state.notify_system_resumed(111);
+        let (state, _) = GuardEngine::step(state, EngineEvent::Tick, 112);
+        assert_eq!(state.protection, ProtectionState::Isolating);
+    }
+
+    #[test]
+    fn strict_partial_timeout_revokes_access_and_partial_success_cannot_release() {
+        let state = EngineState::new(strict_config(), true, true, 100);
+        let (state, _) = strict_round(state, covered_access(), pass_probes(), 110);
+        let event = EngineEvent::TargetRechecked {
+            cfg_rev: state.cfg_rev,
+            runtime_epoch: state.runtime_epoch,
+            target_id: "claude".into(),
+            access: covered_access(),
+            probe: ProbeResult::failed("timeout"),
+        };
+        let (state, cmds) = GuardEngine::step(state, event, 111);
+        assert_eq!(state.protection, ProtectionState::Isolating);
+        assert!(
+            cmds.iter()
+                .any(|cmd| matches!(cmd, EffectCommand::ExecuteIsolation { .. }))
+        );
+    }
+
+    #[test]
+    fn strict_verified_isolation_then_two_full_passes_required_for_release() {
+        let state = EngineState::new(strict_config(), true, true, 100);
+        let (state, _) = strict_round(state, covered_access(), unverified_probes(), 110);
+        let event = EngineEvent::IsolationCompleted {
+            runtime_epoch: state.runtime_epoch,
+            receipt: verified_receipt("strict-isolation"),
+            killed: 0,
+            cli_killed: 0,
+            firewall_rules: 2,
+            quarantined_agents: vec!["claude".into()],
+            network_cut_applied: CutMode::Off,
+            network_note: String::new(),
+        };
+        let (state, cmds) = GuardEngine::step(state, event, 111);
+        assert_eq!(state.protection, ProtectionState::Recovering);
+        assert!(
+            cmds.iter()
+                .any(|cmd| matches!(cmd, EffectCommand::ExecuteFlowANetworkRestore { .. }))
+        );
+        let event = EngineEvent::FlowANetworkRestored {
+            runtime_epoch: state.runtime_epoch,
+            receipt: verified_receipt("strict-probe-path"),
+            app_isolation_intact: true,
+        };
+        let (state, _) = GuardEngine::step(state, event, 112);
+        let (state, cmds) = strict_round(state, covered_access(), pass_probes(), 113);
+        assert_eq!(state.strict_recovery_passes, 1);
+        assert_eq!(state.protection, ProtectionState::NetworkReadyAppHeld);
+        assert!(
+            !cmds
+                .iter()
+                .any(|cmd| matches!(cmd, EffectCommand::ExecuteFlowAAppRelease { .. }))
+        );
+        let event = EngineEvent::TargetRechecked {
+            cfg_rev: state.cfg_rev,
+            runtime_epoch: state.runtime_epoch,
+            target_id: "claude".into(),
+            access: covered_access(),
+            probe: pass_probes()[0].1.clone(),
+        };
+        let (state, cmds) = GuardEngine::step(state, event, 114);
+        assert!(
+            !cmds
+                .iter()
+                .any(|cmd| matches!(cmd, EffectCommand::ExecuteFlowAAppRelease { .. }))
+        );
+        let (state, _) = strict_round(state, covered_access(), unverified_probes(), 115);
+        assert_eq!(state.strict_recovery_passes, 0);
+        let (state, _) = strict_round(state, covered_access(), pass_probes(), 116);
+        let (state, cmds) = strict_round(state, covered_access(), pass_probes(), 117);
+        assert_eq!(state.protection, ProtectionState::Recovering);
+        assert!(
+            cmds.iter()
+                .any(|cmd| matches!(cmd, EffectCommand::ExecuteFlowAAppRelease { .. }))
+        );
+    }
+
+    #[test]
+    fn strict_failed_isolation_notifies_failure_without_claiming_success() {
+        let state = EngineState::new(strict_config(), true, true, 100);
+        let (state, _) = strict_round(state, covered_access(), unverified_probes(), 110);
+        let event = EngineEvent::IsolationCompleted {
+            runtime_epoch: state.runtime_epoch,
+            receipt: OperationReceipt::new("failed", OperationStatus::Partial),
+            killed: 0,
+            cli_killed: 0,
+            firewall_rules: 0,
+            quarantined_agents: Vec::new(),
+            network_cut_applied: CutMode::Off,
+            network_note: String::new(),
+        };
+        let (state, cmds) = GuardEngine::step(state, event, 111);
+        assert_eq!(state.protection, ProtectionState::Degraded);
+        assert!(cmds.iter().any(|cmd| matches!(cmd,
+            EffectCommand::Notify { title, .. } if title == "ClaudeGuard 隔离核验失败"
+        )));
+        assert!(
+            !cmds
+                .iter()
+                .any(|cmd| matches!(cmd, EffectCommand::ExecuteFlowANetworkRestore { .. }))
+        );
     }
 
     #[test]
