@@ -3802,6 +3802,7 @@ impl RealEngineActor {
                 }
             }
         }
+        let single_static_ip_mode = is_single_static_ip_mode(&self.engine.config);
 
         let slots = self.bettbox.public_landing_slots();
         let plan = bettbox_win::plan_chain_failover(
@@ -3830,6 +3831,24 @@ impl RealEngineActor {
                 target_landing_node,
                 ..
             } => {
+                if single_static_ip_mode {
+                    let reason = format!(
+                        "单住宅 IP 保护：前置中转候选已耗尽，保持当前静态住宅出口「{}」，不自动切换到其他住宅 IP；受管应用继续隔离，等待原线路恢复",
+                        self.mihomo.active_node
+                    );
+                    if !self.bottom_line_notified {
+                        self.bottom_line_notified = true;
+                        self.engine
+                            .push_log(now_secs, LogLevel::Warn, "bettbox", &reason);
+                        self.emit_notification(
+                            "trip",
+                            "单住宅 IP 线路故障，应用保持隔离",
+                            &reason,
+                            now_secs,
+                        );
+                    }
+                    return false;
+                }
                 let prev = (!self.mihomo.active_node.trim().is_empty())
                     .then(|| self.mihomo.active_node.clone());
                 ("landing".to_string(), ai_group, prev, target_landing_node)
@@ -5497,6 +5516,21 @@ pub fn access_evidence_from_path(path: &AccessPath, now_secs: u64, rev: u64) -> 
 #[allow(dead_code)]
 fn _unused_policy_preset_guard(_: PolicyPreset, _: HashMap<u32, String>) {}
 
+fn is_single_static_ip_mode(config: &Config) -> bool {
+    if config.preset != PolicyPreset::StrictStaticIp {
+        return false;
+    }
+    let mut pinned_ips = Vec::new();
+    for target in config.enabled_targets() {
+        for ip in &target.expect_ips {
+            if !pinned_ips.contains(&ip.as_str()) {
+                pinned_ips.push(ip.as_str());
+            }
+        }
+    }
+    pinned_ips.len() == 1 && !pinned_ips[0].contains('/')
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -5512,6 +5546,32 @@ mod tests {
     };
     use cg_protocol::EnvInfo;
     use std::sync::atomic::AtomicUsize;
+
+    #[test]
+    fn single_static_ip_mode_requires_one_exact_ip_across_enabled_targets() {
+        let mut config = Config {
+            preset: PolicyPreset::StrictStaticIp,
+            ..Config::default()
+        };
+        for target in &mut config.targets {
+            if target.enabled {
+                target.expect_ips = vec!["203.0.113.8".into()];
+            }
+        }
+        assert!(is_single_static_ip_mode(&config));
+
+        let enabled_target_idx = config
+            .targets
+            .iter()
+            .position(|target| target.enabled)
+            .expect("at least one target is enabled");
+        config.targets[enabled_target_idx].expect_ips =
+            vec!["203.0.113.8".into(), "203.0.113.9".into()];
+        assert!(!is_single_static_ip_mode(&config));
+
+        config.targets[enabled_target_idx].expect_ips = vec!["203.0.113.0/24".into()];
+        assert!(!is_single_static_ip_mode(&config));
+    }
 
     #[derive(Default)]
     struct InMemoryFirewallEngine {
