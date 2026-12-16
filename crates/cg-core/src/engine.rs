@@ -934,6 +934,7 @@ fn clear_compliant_ip_baseline(state: &mut EngineState) {
 fn format_failing_reason(statuses: &[TargetStatus], access_uncovered: bool) -> String {
     let mut whitelist_names: Vec<&str> = Vec::new();
     let mut reach_names: Vec<&str> = Vec::new();
+    let mut unverified_names: Vec<&str> = Vec::new();
     for st in statuses {
         if st.state == TargetState::Fail {
             if st.anchor_kind == AnchorKind::Reachability {
@@ -941,6 +942,8 @@ fn format_failing_reason(statuses: &[TargetStatus], access_uncovered: bool) -> S
             } else {
                 whitelist_names.push(st.name.as_str());
             }
+        } else if st.state == TargetState::Unverified && st.fail_streak > 0 {
+            unverified_names.push(st.name.as_str());
         }
     }
     let mut parts: Vec<String> = Vec::new();
@@ -949,6 +952,12 @@ fn format_failing_reason(statuses: &[TargetStatus], access_uncovered: bool) -> S
     }
     if !reach_names.is_empty() {
         parts.push(format!("{} 经代理不可达", reach_names.join("、")));
+    }
+    if !unverified_names.is_empty() {
+        parts.push(format!(
+            "{} 连续无法核验住宅出口，已按安全策略隔离",
+            unverified_names.join("、")
+        ));
     }
     if !parts.is_empty() {
         parts.join("；")
@@ -1237,8 +1246,12 @@ fn handle_round_completed(
         let streak = match eval.verdict {
             PolicyVerdict::Fail if paused => prev_streak,
             PolicyVerdict::Fail => prev_streak.saturating_add(1),
-            // Unverified and Pass both reset consecutive fail streak so Unverified never trips.
-            PolicyVerdict::Pass | PolicyVerdict::Unverified => 0,
+            // An unreachable endpoint cannot prove that the pinned egress is still safe.
+            // Accumulate the same debounce streak as a policy failure so sustained probe
+            // outages eventually isolate the guarded applications.
+            PolicyVerdict::Unverified if paused => prev_streak,
+            PolicyVerdict::Unverified => prev_streak.saturating_add(1),
+            PolicyVerdict::Pass => 0,
         };
         slot.apply_at(&probe, &eval, streak, now_secs);
         next_statuses.push(slot);
@@ -1246,7 +1259,10 @@ fn handle_round_completed(
 
     let failing_ids: Vec<String> = next_statuses
         .iter()
-        .filter(|s| s.state == TargetState::Fail)
+        .filter(|s| {
+            s.state == TargetState::Fail
+                || (s.state == TargetState::Unverified && s.fail_streak > 0)
+        })
         .map(|s| s.id.clone())
         .collect();
     let enabled_count = next_statuses
@@ -3195,7 +3211,21 @@ mod tests {
                 .any(|c| matches!(c, EffectCommand::Notify { class, .. } if class == "warning"))
         );
 
-        // Unverified round resets streak & NEVER trips & blocks launch!
+        // A verified recovery clears the preceding policy-failure streak.
+        let (state, _) = GuardEngine::step(
+            state,
+            EngineEvent::RoundCompleted {
+                cfg_rev: 0,
+                runtime_epoch: 1,
+                purpose: CheckPurpose::Monitor,
+                access: covered_access(),
+                probes: pass_probes(),
+            },
+            115,
+        );
+
+        // A transient Unverified result contributes to the debounce streak, then a
+        // sustained outage trips and isolates. Launch remains blocked meanwhile.
         let (state, cmds_u) = GuardEngine::step(
             state,
             EngineEvent::RoundCompleted {
@@ -3208,7 +3238,7 @@ mod tests {
             120,
         );
         assert_eq!(state.protection, ProtectionState::Monitoring);
-        assert_eq!(state.target_statuses[1].fail_streak, 0);
+        assert_eq!(state.target_statuses[1].fail_streak, 1);
         assert!(
             !cmds_u
                 .iter()
@@ -3216,18 +3246,7 @@ mod tests {
         );
         assert!(!GuardEngine::evaluate_launch_gate(&state, 120).allowed);
 
-        // Two consecutive fails -> trips!
-        let (state, _) = GuardEngine::step(
-            state,
-            EngineEvent::RoundCompleted {
-                cfg_rev: 0,
-                runtime_epoch: 1,
-                purpose: CheckPurpose::Monitor,
-                access: covered_access(),
-                probes: fail_probes(),
-            },
-            130,
-        );
+        // A second consecutive Unverified result trips just like a sustained failure.
         let (state, cmds2) = GuardEngine::step(
             state,
             EngineEvent::RoundCompleted {
@@ -3235,9 +3254,9 @@ mod tests {
                 runtime_epoch: 1,
                 purpose: CheckPurpose::Monitor,
                 access: covered_access(),
-                probes: fail_probes(),
+                probes: unverified_probes(),
             },
-            140,
+            130,
         );
         assert_eq!(state.protection, ProtectionState::Isolating);
         assert!(
@@ -5121,9 +5140,9 @@ mod tests {
     }
 
     #[test]
-    fn reachability_timeout_never_trips_and_still_blocks_launch_gate() {
+    fn sustained_reachability_timeout_trips_and_blocks_launch_gate() {
         let mut cfg = armed_config();
-        cfg.trip_threshold = 1;
+        cfg.trip_threshold = 2;
         let state = EngineState::new(cfg, true, true, 100);
 
         // Claude & Codex pass, Antigravity (Reachability) times out twice in a row.
@@ -5155,14 +5174,14 @@ mod tests {
             },
             125,
         );
-        assert_eq!(state.protection, ProtectionState::Monitoring);
+        assert_eq!(state.protection, ProtectionState::Isolating);
         assert!(
             !cmds1
                 .iter()
                 .any(|c| matches!(c, EffectCommand::ExecuteIsolation { .. }))
         );
         assert!(
-            !cmds2
+            cmds2
                 .iter()
                 .any(|c| matches!(c, EffectCommand::ExecuteIsolation { .. }))
         );
@@ -5172,7 +5191,7 @@ mod tests {
             .find(|t| t.id == "antigravity")
             .expect("antigravity status");
         assert_eq!(ag.state, TargetState::Unverified);
-        assert_eq!(ag.fail_streak, 0);
+        assert_eq!(ag.fail_streak, 2);
         // Launch Gate still refuses launching while Antigravity backend is unreachable.
         assert!(!GuardEngine::evaluate_launch_gate(&state, 125).allowed);
     }
