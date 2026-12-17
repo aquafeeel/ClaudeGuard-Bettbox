@@ -736,7 +736,10 @@ impl RealEngineActor {
                 Ok(report) if report.clean() => {}
                 Err(PlatformError::Unsupported { .. })
                     if !engine.config.strict_static_protection_active() => {}
-                result => strict_cleanup_error = Some(format!("显式解除保护的严格出口规则清理未核验：{result:?}")),
+                result => {
+                    strict_cleanup_error =
+                        Some(format!("显式解除保护的严格出口规则清理未核验：{result:?}"))
+                }
             }
             if caps.app_quarantine {
                 let _ = leak_shield_win::clear_leak_shield();
@@ -1036,7 +1039,10 @@ impl RealEngineActor {
         if !cfg.strict_static_protection_active() {
             return Ok(());
         }
-        if !matches!(cfg.proxy_host.trim(), "127.0.0.1" | "::1" | "[::1]" | "localhost") {
+        if !matches!(
+            cfg.proxy_host.trim(),
+            "127.0.0.1" | "::1" | "[::1]" | "localhost"
+        ) {
             return Err("严格出口要求本机 loopback 代理地址".into());
         }
         if cfg.proxy_port == 0 {
@@ -1044,7 +1050,11 @@ impl RealEngineActor {
         }
         let mut programs = Vec::new();
         for agent in &cfg.guarded_agents {
-            for path in self.driver.discover_agent_exes(agent).map_err(|e| e.to_string())? {
+            for path in self
+                .driver
+                .discover_agent_exes(agent)
+                .map_err(|e| e.to_string())?
+            {
                 if !programs.contains(&path) {
                     programs.push(path);
                 }
@@ -1052,7 +1062,11 @@ impl RealEngineActor {
         }
         if cfg.kill_cli_on_fail {
             for cli in paired_clis_for_agents(&cfg.guarded_agents) {
-                for path in self.driver.discover_cli_exes(cli).map_err(|e| e.to_string())? {
+                for path in self
+                    .driver
+                    .discover_cli_exes(cli)
+                    .map_err(|e| e.to_string())?
+                {
                     if !programs.contains(&path) {
                         programs.push(path);
                     }
@@ -1064,13 +1078,15 @@ impl RealEngineActor {
         }
         let fw = self.driver.firewall();
         if apply {
-            let coverage = fw.apply_strict_egress(&programs, cfg.proxy_port)
+            let coverage = fw
+                .apply_strict_egress(&programs, cfg.proxy_port)
                 .map_err(|e| e.to_string())?;
             if !coverage.complete() {
                 return Err(format!("严格出口安装不完整：{}", coverage.summary()));
             }
         }
-        let coverage = fw.verify_strict_egress(&programs, cfg.proxy_port)
+        let coverage = fw
+            .verify_strict_egress(&programs, cfg.proxy_port)
             .map_err(|e| e.to_string())?;
         if !coverage.complete() {
             return Err(format!("严格出口核验不完整：{}", coverage.summary()));
@@ -1089,7 +1105,9 @@ impl RealEngineActor {
                         let _ = self.driver.kill_gui_agent(agent);
                     }
                 }
-                _ => { let _ = self.driver.kill_gui_agent(agent); }
+                _ => {
+                    let _ = self.driver.kill_gui_agent(agent);
+                }
             }
         }
         if self.engine.config.kill_cli_on_fail {
@@ -1104,7 +1122,12 @@ impl RealEngineActor {
         self.engine.last_error = format!("严格出口保护失败，保持应用隔离：{error}");
         self.engine.launch_error = self.engine.last_error.clone();
         self.mutation_error = Some(self.engine.last_error.clone());
-        self.engine.push_log(now, LogLevel::Warn, "strict_egress", &self.engine.last_error.clone());
+        self.engine.push_log(
+            now,
+            LogLevel::Warn,
+            "strict_egress",
+            &self.engine.last_error.clone(),
+        );
     }
 
     fn ensure_strict_egress(&mut self, apply: bool, now: u64) -> Result<(), String> {
@@ -1274,7 +1297,8 @@ impl RealEngineActor {
             return;
         }
         if self.ensure_strict_egress(true, now).is_err()
-            || !self.driver.capabilities().app_quarantine {
+            || !self.driver.capabilities().app_quarantine
+        {
             return;
         }
 
@@ -1572,7 +1596,11 @@ impl RealEngineActor {
                     target_cfg_rev: _,
                 } => match (if self.engine.lifecycle == Lifecycle::Armed {
                     self.strict_egress_for_config(&config, true)
-                } else { Ok(()) }).and_then(|_| self.config_store.save_verified(&config)) {
+                } else {
+                    Ok(())
+                })
+                .and_then(|_| self.config_store.save_verified(&config))
+                {
                     Ok(saved) => {
                         self.step_and_run(
                             EngineEvent::ConfigPersisted {
@@ -2098,9 +2126,14 @@ impl RealEngineActor {
         if let Err(err) = self.ensure_strict_egress(false, now) {
             receipt.status = OperationStatus::Failed;
             receipt.error = Some(err);
-            self.step_and_run(EngineEvent::FlowANetworkRestored {
-                runtime_epoch, receipt, app_isolation_intact: false,
-            }, now);
+            self.step_and_run(
+                EngineEvent::FlowANetworkRestored {
+                    runtime_epoch,
+                    receipt,
+                    app_isolation_intact: false,
+                },
+                now,
+            );
             return;
         }
         let cut_clear = firewall_com::clear_global_cut(self.driver.firewall());
@@ -2226,9 +2259,13 @@ impl RealEngineActor {
         if let Err(err) = self.ensure_strict_egress(false, now) {
             receipt.status = OperationStatus::Failed;
             receipt.error = Some(err);
-            self.step_and_run(EngineEvent::FlowAAppReleaseCompleted {
-                runtime_epoch, receipt,
-            }, now);
+            self.step_and_run(
+                EngineEvent::FlowAAppReleaseCompleted {
+                    runtime_epoch,
+                    receipt,
+                },
+                now,
+            );
             return;
         }
         let mut all_ok = true;
@@ -2353,8 +2390,11 @@ impl RealEngineActor {
         if !is_stopping {
             match self.driver.firewall().remove_strict_egress() {
                 Ok(report) if report.clean() => {
-                    receipt.push_item("strict_egress_remove", OperationStatus::Verified,
-                        format!("removed {} persistent rule(s)", report.removed));
+                    receipt.push_item(
+                        "strict_egress_remove",
+                        OperationStatus::Verified,
+                        format!("removed {} persistent rule(s)", report.removed),
+                    );
                 }
                 Err(PlatformError::Unsupported { .. })
                     if !self.engine.config.strict_static_protection_active() => {}
@@ -2734,7 +2774,9 @@ impl RealEngineActor {
                 if let Err(reason) = self.ensure_strict_egress(false, now) {
                     let snap = self.publish_snapshot(snapshot_store, now);
                     let _ = reply.send(PipeResponse::LaunchGate {
-                        allowed: false, reason, snapshot: Some(Box::new(snap)),
+                        allowed: false,
+                        reason,
+                        snapshot: Some(Box::new(snap)),
                     });
                     return;
                 }
@@ -3859,6 +3901,97 @@ impl RealEngineActor {
                             receipt: None,
                         });
                     }
+                }
+            }
+            PipeRequest::DiscoverBettboxSetup => {
+                let store = self.bettbox.clone();
+                let reply_copy = reply.clone();
+                if std::thread::Builder::new()
+                    .name("cg-setup-discover".into())
+                    .spawn(move || {
+                        let excluded: Vec<String> = store
+                            .public_landing_slots()
+                            .into_iter()
+                            .map(|s| s.name)
+                            .collect();
+                        let response = match bettbox_win::discover_setup_nodes(
+                            Some(&store.get_override()),
+                            &excluded,
+                        ) {
+                            Ok(nodes) => PipeResponse::BettboxSetup {
+                                nodes,
+                                note: "已读取全部具体节点，策略组与已保存的住宅落地已排除".into(),
+                            },
+                            Err(message) => PipeResponse::Error {
+                                code: ErrorCode::IoFailed,
+                                message,
+                                receipt: None,
+                            },
+                        };
+                        let _ = reply_copy.send(response);
+                    })
+                    .is_err()
+                {
+                    let _ = reply.send(PipeResponse::Error {
+                        code: ErrorCode::Internal,
+                        message: "无法创建节点读取线程".into(),
+                        receipt: None,
+                    });
+                }
+            }
+            PipeRequest::ApplyBettboxSetup {
+                relay_node,
+                slot,
+                process_names,
+            } => {
+                let Some(in_flight) = InFlightGuard::try_acquire(&self.bettbox_op_in_flight) else {
+                    let _ = reply.send(PipeResponse::Error {
+                        code: ErrorCode::Busy,
+                        message: "Bettbox 设置操作正在执行".into(),
+                        receipt: None,
+                    });
+                    return;
+                };
+                let store = self.bettbox.clone();
+                let data_dir = self.data_dir.clone();
+                let reply_copy = reply.clone();
+                if std::thread::Builder::new().name("cg-setup-export".into()).spawn(move || {
+                    let _in_flight = in_flight;
+                    let result = (|| -> Result<OperationReceipt, String> {
+                        let old_slots = store.secret_landing_slots();
+                        let password = if slot.clear_password { String::new() } else {
+                            slot.password.as_ref().filter(|s| !s.is_empty()).cloned()
+                                .unwrap_or_else(|| old_slots.iter().find(|s| s.slot.eq_ignore_ascii_case(slot.slot.trim())).map(|s| s.password.clone()).unwrap_or_default())
+                        };
+                        let secret = bettbox_win::LandingSlotSecret {
+                            slot: slot.slot.clone(), name: slot.name.clone(), enabled: slot.enabled,
+                            server: slot.server.clone(), port: slot.port, username: slot.username.clone(), password,
+                            udp: slot.udp, ..Default::default()
+                        };
+                        let content = bettbox_win::generate_unified_setup_js(&relay_node, &secret, &process_names)?;
+                        let excluded = old_slots.iter().map(|s| s.name.clone()).collect::<Vec<_>>();
+                        let nodes = bettbox_win::discover_setup_nodes(Some(&store.get_override()), &excluded)?;
+                        if !nodes.iter().any(|n| n.name == relay_node) { return Err("所选机场节点已不可用或属于策略组，请刷新节点列表".into()); }
+                        store.save_landing_slot(slot)?;
+                        let paths = if cfg!(test) { bettbox_win::export_unified_setup_to_dirs(&data_dir, &[], &content) }
+                            else { bettbox_win::export_unified_setup(&data_dir, &content) }
+                            .map_err(|e| format!("住宅凭据已保存，但脚本导出失败。{e}"))?;
+                        let mut receipt = OperationReceipt::new(format!("bettbox-setup-{now}"), OperationStatus::Partial);
+                        receipt.verified_scope = paths[0].to_string_lossy().into_owned();
+                        for path in paths { receipt.push_item("script_export", OperationStatus::Verified, format!("已导出脚本 {}", path.display())); }
+                        let next = "尚未在 Bettbox 生效。请在 Bettbox 脚本页面导入 claudeguard-unified-setup.js，在当前订阅配置中选择该脚本并重新加载。此脚本替换当前订阅的脚本选择，请先保留原脚本。启用 TUN 后返回执行出口验证。脚本会启用规则模式并优先路由所选进程，其余规则和节点保持原样。claudeguard-daemon.exe 对内置探测域名的访问也会走同一住宅链路，通知流量不变。若所选中转未出现在订阅脚本输入节点中、已含 dialer-proxy 或名称冲突，所选应用与探测将被 REJECT。";
+                        receipt.remaining.push(next.into());
+                        receipt.push_item("activation_pending", OperationStatus::Unknown, next);
+                        receipt.push_item("credential_file", OperationStatus::Verified, "住宅密码已 DPAPI 加密保存。导出的 Bettbox 脚本含连接凭据，请妥善保管");
+                        Ok(receipt)
+                    })();
+                    let response = match result {
+                        Ok(receipt) => PipeResponse::Ack { receipt: Some(receipt), snapshot: None },
+                        Err(message) => PipeResponse::Error { code: ErrorCode::ValidationFailed, message, receipt: None },
+                    };
+                    let _ = reply_copy.send(response);
+                }).is_err() {
+                    let _ = reply.send(PipeResponse::Error { code: ErrorCode::Internal, message: "无法创建设置导出线程".into(), receipt: None });
                 }
             }
             PipeRequest::ExportBettboxOverrideScript => {
@@ -5791,24 +5924,43 @@ mod tests {
     impl FirewallEngine for InMemoryFirewallEngine {
         fn apply_strict_egress(&self, programs: &[PathBuf], port: u16) -> PlatformResult<Coverage> {
             if self.strict_apply_fails.load(Ordering::Acquire) {
-                return Err(PlatformError::unsupported("strict_egress", "injected apply failure"));
+                return Err(PlatformError::unsupported(
+                    "strict_egress",
+                    "injected apply failure",
+                ));
             }
             *self.strict.lock().unwrap() = Some((programs.to_vec(), port));
             self.verify_strict_egress(programs, port)
         }
 
-        fn verify_strict_egress(&self, programs: &[PathBuf], port: u16) -> PlatformResult<Coverage> {
+        fn verify_strict_egress(
+            &self,
+            programs: &[PathBuf],
+            port: u16,
+        ) -> PlatformResult<Coverage> {
             let matches = !self.strict_verify_fails.load(Ordering::Acquire)
-                && self.strict.lock().unwrap().as_ref()
-                    == Some(&(programs.to_vec(), port));
-            Ok(Coverage { desired: programs.len(), verified: if matches { programs.len() } else { 0 },
-                added: 0, query_ok: true })
+                && self.strict.lock().unwrap().as_ref() == Some(&(programs.to_vec(), port));
+            Ok(Coverage {
+                desired: programs.len(),
+                verified: if matches { programs.len() } else { 0 },
+                added: 0,
+                query_ok: true,
+            })
         }
 
         fn remove_strict_egress(&self) -> PlatformResult<RemoveReport> {
             self.strict_removes.fetch_add(1, Ordering::AcqRel);
-            let removed = self.strict.lock().unwrap().take().map_or(0, |(p, _)| p.len());
-            Ok(RemoveReport { removed, remaining: 0, query_ok: true })
+            let removed = self
+                .strict
+                .lock()
+                .unwrap()
+                .take()
+                .map_or(0, |(p, _)| p.len());
+            Ok(RemoveReport {
+                removed,
+                remaining: 0,
+                query_ok: true,
+            })
         }
 
         fn engine_name(&self) -> &'static str {
@@ -6291,7 +6443,10 @@ mod tests {
         cfg
     }
 
-    fn strict_test_actor(dir: &std::path::Path, driver: Arc<ControllableDriver>) -> RealEngineActor {
+    fn strict_test_actor(
+        dir: &std::path::Path,
+        driver: Arc<ControllableDriver>,
+    ) -> RealEngineActor {
         // Disable the separate native Leak Shield cleanup path in these mock-only tests.
         driver.app_quarantine.store(false, Ordering::Release);
         let runner = Arc::new(DelayedProbeRunner {
@@ -6303,8 +6458,14 @@ mod tests {
         let recovery = Arc::new(MockRecoveryExecutor::new(MockRecoveryState::default()));
         let (tx, _rx) = mpsc::sync_channel(16);
         let mut actor = RealEngineActor::bootstrap_with_syncer(
-            dir.to_path_buf(), driver, runner, recovery, tx, noop_shield_syncer(),
-        ).actor;
+            dir.to_path_buf(),
+            driver,
+            runner,
+            recovery,
+            tx,
+            noop_shield_syncer(),
+        )
+        .actor;
         actor.engine.config = make_cfg("US");
         actor.engine.config.preset = PolicyPreset::StrictStaticIp;
         actor.engine.config.guarded_agents = vec!["claude".into()];
@@ -6334,10 +6495,19 @@ mod tests {
         assert!(actor.ensure_strict_egress(true, now_unix_secs()).is_err());
         assert_eq!(actor.engine.protection, ProtectionState::Degraded);
         assert!(!actor.engine.checking);
-        assert!(!GuardEngine::evaluate_launch_gate_for_agent(
-            &actor.engine, Some("claude"), now_unix_secs(),
-        ).allowed);
-        assert!(!driver.fw.enumerate_rules("ClaudeGuard Block").unwrap().is_empty());
+        assert!(
+            !GuardEngine::evaluate_launch_gate_for_agent(
+                &actor.engine,
+                Some("claude"),
+                now_unix_secs(),
+            )
+            .allowed
+        );
+        assert!(!driver
+            .fw
+            .enumerate_rules("ClaudeGuard Block")
+            .unwrap()
+            .is_empty());
         assert_eq!(driver.fw.strict_removes.load(Ordering::Acquire), 0);
     }
 
@@ -6352,12 +6522,24 @@ mod tests {
         firewall_com::quarantine_agent(&*driver.fw, "claude", &exes).unwrap();
         driver.fw.strict_verify_fails.store(true, Ordering::Release);
         actor.run_flow_a_app_release("strict-failed-release", actor.engine.runtime_epoch, now);
-        assert!(!driver.fw.enumerate_rules("ClaudeGuard Block").unwrap().is_empty());
+        assert!(!driver
+            .fw
+            .enumerate_rules("ClaudeGuard Block")
+            .unwrap()
+            .is_empty());
         assert!(driver.fw.strict.lock().unwrap().is_some());
         assert_ne!(actor.engine.protection, ProtectionState::Monitoring);
-        actor.run_flow_a_network_restore("strict-failed-restore", actor.engine.runtime_epoch,
-            &["claude".into()], now);
-        assert!(!driver.fw.enumerate_rules("ClaudeGuard Block").unwrap().is_empty());
+        actor.run_flow_a_network_restore(
+            "strict-failed-restore",
+            actor.engine.runtime_epoch,
+            &["claude".into()],
+            now,
+        );
+        assert!(!driver
+            .fw
+            .enumerate_rules("ClaudeGuard Block")
+            .unwrap()
+            .is_empty());
         assert_eq!(driver.fw.strict_removes.load(Ordering::Acquire), 0);
     }
 
@@ -6373,9 +6555,12 @@ mod tests {
         assert_eq!(driver.fw.strict_removes.load(Ordering::Acquire), 0);
 
         let mut actor = strict_test_actor(dir.path(), driver.clone());
-        actor.step_and_run(EngineEvent::DisarmAndRestoreFlowB {
-            reason: "mock explicit disarm".into(),
-        }, now);
+        actor.step_and_run(
+            EngineEvent::DisarmAndRestoreFlowB {
+                reason: "mock explicit disarm".into(),
+            },
+            now,
+        );
         assert!(driver.fw.strict.lock().unwrap().is_none());
         assert_eq!(driver.fw.strict_removes.load(Ordering::Acquire), 1);
         assert!(disarm::read_disarmed(dir.path()).unwrap().is_some());
@@ -6408,8 +6593,10 @@ mod tests {
         let recovery = Arc::new(PlatformRecoveryExecutor::new(driver.clone()));
         let coord = boot_actor(dir.path(), driver.clone(), runner, recovery);
         entered_rx.recv_timeout(Duration::from_secs(2)).unwrap();
-        assert!(driver.fw.strict.lock().unwrap().is_some(),
-            "persistent strict rules must exist before the first probe");
+        assert!(
+            driver.fw.strict.lock().unwrap().is_some(),
+            "persistent strict rules must exist before the first probe"
+        );
         let rules = driver.fw.enumerate_rules("ClaudeGuard Block").unwrap();
         for spec in firewall_com::agent_quarantine_specs(
             "claude",
@@ -6444,8 +6631,10 @@ mod tests {
             .enumerate_rules("ClaudeGuard Block")
             .unwrap()
             .is_empty());
-        assert!(driver.fw.strict.lock().unwrap().is_some(),
-            "successful recovery must retain persistent strict rules");
+        assert!(
+            driver.fw.strict.lock().unwrap().is_some(),
+            "successful recovery must retain persistent strict rules"
+        );
     }
 
     #[test]

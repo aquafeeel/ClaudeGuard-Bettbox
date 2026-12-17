@@ -83,6 +83,15 @@ impl DaemonClient {
         let now = now_unix_secs();
 
         match req {
+            PipeRequest::DiscoverBettboxSetup => PipeResponse::BettboxSetup {
+                nodes: vec![crate::protocol::MihomoNodeInfo { name: "演示机场节点".into(), delay_ms: Some(80) }],
+                note: "演示数据，不代表真实 Bettbox 配置".into(),
+            },
+            PipeRequest::ApplyBettboxSetup { .. } => PipeResponse::Error {
+                code: ErrorCode::Internal,
+                receipt: None,
+                message: "演示模式不会保存住宅凭证或导出实际脚本，请连接真实服务后操作".into(),
+            },
             PipeRequest::GetSnapshot => PipeResponse::Snapshot {
                 snapshot: Box::new(snap.clone()),
             },

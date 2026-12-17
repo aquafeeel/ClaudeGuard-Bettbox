@@ -253,7 +253,7 @@ pub fn render_overview(
             .on_mouse_up(
                 MouseButton::Left,
                 cx.listener(move |_, _, _, cx| {
-                    ctrl_onb.update(cx, |c, cx| c.open_onboarding_modal(cx));
+                    ctrl_onb.update(cx, |c, cx| c.open_setup_modal(cx));
                 }),
             ),
         )

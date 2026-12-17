@@ -449,6 +449,11 @@ pub fn parse_args(mut args: impl Iterator<Item = String>) -> Result<LaunchArgs, 
 /// Persistent `DraftTextInput` entities held inside [`AppController`] so edits survive
 /// background refreshes AND window close/reopen cycles.
 pub struct InputHandles {
+    pub setup_expected_ip: Entity<DraftTextInput>,
+    pub setup_host: Entity<DraftTextInput>,
+    pub setup_port: Entity<DraftTextInput>,
+    pub setup_user: Entity<DraftTextInput>,
+    pub setup_password: Entity<DraftTextInput>,
     pub search: Entity<DraftTextInput>,
     pub proxy_port: Entity<DraftTextInput>,
     pub interval_secs: Entity<DraftTextInput>,
@@ -505,6 +510,7 @@ pub struct AppController {
     pub inputs: InputHandles,
     pub console_scroll: ScrollHandle,
     pub audit_list_scroll: UniformListScrollHandle,
+    pub setup: crate::views::setup::SetupState,
     pub show_onboarding: bool,
     pub onboarding_dismissed: bool,
     pub onboarding_probe: Option<OnboardingProbeResult>,
@@ -615,6 +621,16 @@ impl AppController {
         });
 
         let inputs = InputHandles {
+            setup_expected_ip: make_input("住宅固定出口 IP，与 SOCKS5 主机可以不同", true, false, true,
+                |c, t| { c.setup.expected_ip = t.into(); c.setup.error = None; true }, None, cx),
+            setup_host: make_input("住宅 SOCKS5 主机或 IP", true, false, true,
+                |c, t| { c.setup.host = t.into(); c.setup.invalidate_export(); true }, None, cx),
+            setup_port: make_input("1–65535", true, false, true,
+                |c, t| { c.setup.port = t.into(); c.setup.invalidate_export(); true }, None, cx),
+            setup_user: make_input("账号（可选）", true, false, true,
+                |c, t| { c.setup.username = t.into(); c.setup.invalidate_export(); true }, None, cx),
+            setup_password: make_input("密码（留空保留此槽位的已存密码）", true, true, true,
+                |c, t| { c.setup.password = t.into(); c.setup.invalidate_export(); true }, None, cx),
             search: search_input,
             proxy_port: make_input(
                 "7890",
@@ -930,6 +946,7 @@ impl AppController {
             inputs,
             console_scroll: ScrollHandle::new(),
             audit_list_scroll: UniformListScrollHandle::default(),
+            setup: crate::views::setup::SetupState::default(),
             show_onboarding: false,
             onboarding_dismissed: false,
             onboarding_probe: None,
@@ -1157,7 +1174,7 @@ impl AppController {
     }
 
     pub fn has_modal_open(&self) -> bool {
-        self.show_onboarding || self.show_plugins_modal
+        self.setup.open || self.show_onboarding || self.show_plugins_modal
     }
 
     pub fn set_nav(&mut self, section: NavSection, cx: &mut Context<Self>) {
@@ -1562,11 +1579,9 @@ impl AppController {
             if !was_open && self.onboarding_probe.is_none() && !self.onboarding_loading {
                 self.probe_onboarding(cx);
             }
-        } else if snapshot.lifecycle != Lifecycle::Unconfigured {
-            self.show_onboarding = false;
-            self.onboarding_submitting = false;
-            self.onboarding_error = None;
         }
+        // An explicitly reopened onboarding modal stays open during snapshot polling.
+        // Completion/skip handlers own its closing state.
         // Relay new Session-0 daemon notifications to Session-1 Windows Action Center
         let max_toast_seq = snapshot
             .recent_toasts
@@ -3304,10 +3319,18 @@ impl AppController {
             cx.notify();
             return;
         };
-        let cfg = match crate::state::build_onboarding_config(
+        if self.setup.use_selection_for_onboarding {
+            if let Err(error) = self.setup.validate_probe(probe) {
+                self.onboarding_error = Some(error); cx.notify(); return;
+            }
+        }
+        let strategy = if self.setup.use_selection_for_onboarding {
+            crate::protocol::OnboardingStrategy::StrictStaticIp
+        } else { self.drafts.onboarding_strategy };
+        let mut cfg = match crate::state::build_onboarding_config(
             &base,
             probe,
-            self.drafts.onboarding_strategy,
+            strategy,
             &self.drafts.onboarding_custom_cidr,
             &self.drafts.onboarding_custom_regions,
         ) {
@@ -3318,6 +3341,10 @@ impl AppController {
                 return;
             }
         };
+
+        if self.setup.use_selection_for_onboarding {
+            cfg.guarded_agents = self.setup.selected_agents.clone();
+        }
 
         // Keep modal open until daemon confirms persistence; prevents flicker and
         // avoids 1s background poll reopening the modal on validation/IPC failure.
@@ -3413,6 +3440,7 @@ impl AppController {
     }
 
     pub fn open_onboarding_modal(&mut self, cx: &mut Context<Self>) {
+        self.setup.use_selection_for_onboarding = false;
         self.show_onboarding = true;
         self.onboarding_dismissed = false;
         self.onboarding_submitting = false;
@@ -4131,7 +4159,9 @@ impl ConsoleWindowView {
         cx: &mut Context<Self>,
     ) {
         self.ctrl.update(cx, |c, cx| {
-            if c.show_plugins_modal {
+            if c.setup.open {
+                if !c.setup.saving { c.setup.open = false; cx.notify(); }
+            } else if c.show_plugins_modal {
                 c.show_plugins_modal = false;
                 cx.notify();
             } else if c.show_onboarding {
@@ -4600,7 +4630,10 @@ impl Render for ConsoleWindowView {
                 cx,
             ));
         }
-        if show_onboarding {
+        if ctrl_entity.read(cx).setup.open {
+            root = root.child(views::setup::render_setup_modal(ctrl_entity.clone(), p, cx));
+        }
+        if show_onboarding && !ctrl_entity.read(cx).setup.open {
             root = root.child(views::onboarding::render_onboarding_modal(
                 ctrl_entity.clone(),
                 p,

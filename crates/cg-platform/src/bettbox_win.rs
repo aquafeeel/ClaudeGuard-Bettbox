@@ -637,6 +637,174 @@ pub fn resolve_active_chain_topology(
     })
 }
 
+/// Concrete outbound nodes across every group/provider, excluding policy groups and managed landings.
+pub fn parse_setup_nodes(body: &str, excluded: &[String]) -> Result<Vec<MihomoNodeInfo>, String> {
+    let root: serde_json::Value = serde_json::from_str(body).map_err(|_| "节点列表格式无效")?;
+    let proxies = root
+        .get("proxies")
+        .and_then(|v| v.as_object())
+        .ok_or("节点列表缺少 proxies")?;
+    let mut nodes = Vec::new();
+    for (name, value) in proxies {
+        let kind = value
+            .get("type")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        if !matches!(
+            kind.as_str(),
+            "ss" | "shadowsocks"
+                | "ssr"
+                | "shadowsocksr"
+                | "vmess"
+                | "vless"
+                | "trojan"
+                | "hysteria"
+                | "hysteria2"
+                | "tuic"
+                | "wireguard"
+                | "socks5"
+                | "http"
+                | "ssh"
+                | "mieru"
+                | "snell"
+                | "anytls"
+        ) || value.get("all").is_some()
+            || excluded.contains(name)
+            || name.starts_with("__ClaudeGuard_")
+            || name.contains(['\r', '\n', ','])
+        {
+            continue;
+        }
+        let delay_ms = value
+            .get("history")
+            .and_then(|v| v.as_array())
+            .and_then(|a| a.last())
+            .and_then(|v| v.get("delay"))
+            .and_then(|v| v.as_u64())
+            .and_then(|n| u32::try_from(n).ok());
+        nodes.push(MihomoNodeInfo {
+            name: name.clone(),
+            delay_ms,
+        });
+    }
+    nodes.sort_by(|a, b| a.name.cmp(&b.name));
+    Ok(nodes)
+}
+
+/// Read only, with the same loopback validation and authentication as connector inspection.
+pub fn discover_setup_nodes(
+    override_cfg: Option<&CustomControllerOverride>,
+    excluded: &[String],
+) -> Result<Vec<MihomoNodeInfo>, String> {
+    let agent = build_loopback_agent();
+    let (endpoints, _, _) = resolve_ordered_endpoints(override_cfg);
+    for (ep, _) in endpoints {
+        if verify_mihomo_endpoint(&agent, &ep).is_err() {
+            continue;
+        }
+        if let Ok(response) = apply_auth(
+            agent.get(&format!("{}/proxies", ep.base_url)),
+            ep.secret.as_deref(),
+        )
+        .call()
+        {
+            if let Ok(body) = response.into_string() {
+                return parse_setup_nodes(&body, excluded);
+            }
+        }
+    }
+    Err("无法读取本机 Bettbox 节点，请先启动 Bettbox 并检查外部控制器连接".into())
+}
+
+/// Generate an independent additive script. Every selected process has one fixed SOCKS5 outbound.
+pub fn generate_unified_setup_js(
+    relay: &str,
+    slot: &LandingSlotSecret,
+    processes: &[String],
+) -> Result<String, String> {
+    if relay.trim().is_empty()
+        || relay.len() > 512
+        || relay.contains(['\r', '\n', ','])
+        || relay.starts_with("__ClaudeGuard_")
+        || matches!(
+            relay.to_ascii_uppercase().as_str(),
+            "DIRECT" | "REJECT" | "GLOBAL"
+        )
+    {
+        return Err("请选择具体机场节点".into());
+    }
+    if !slot.enabled
+        || slot.server.trim().is_empty()
+        || slot.port == 0
+        || slot.server.chars().any(char::is_whitespace)
+        || slot.server.contains(['/', '\\', ','])
+        || slot.server.eq_ignore_ascii_case("localhost")
+        || slot
+            .server
+            .parse::<IpAddr>()
+            .is_ok_and(|ip| ip.is_loopback() || ip.is_unspecified())
+    {
+        return Err("请填写有效的固定住宅 SOCKS5 服务器和端口".into());
+    }
+    if processes.is_empty() || processes.len() > 64 {
+        return Err("请选择 1~64 个应用进程".into());
+    }
+    let mut names = Vec::new();
+    for name in processes {
+        let name = name.trim();
+        if name.len() > 128
+            || !name.to_ascii_lowercase().ends_with(".exe")
+            || name.len() <= 4
+            || !name
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | ' '))
+        {
+            return Err("进程名称必须是 .exe 文件名，不能包含路径或规则分隔符".into());
+        }
+        if !names.iter().any(|n: &String| n.eq_ignore_ascii_case(name)) {
+            names.push(name.to_string());
+        }
+    }
+    let proxy = serde_json::json!({"name":"__ClaudeGuard_Residential", "type":"socks5", "server":slot.server.trim(), "port":slot.port,
+        "username":slot.username, "password":slot.password, "udp":slot.udp, "dialer-proxy":relay});
+    Ok(include_str!("../assets/bettbox-unified-setup.js")
+        .replace(
+            "/*__CG_PROXY__*/null",
+            &serde_json::to_string(&proxy).map_err(|_| "无法生成代理配置")?,
+        )
+        .replace(
+            "/*__CG_PROCESSES__*/[]",
+            &serde_json::to_string(&names).map_err(|_| "无法生成进程规则")?,
+        ))
+}
+
+/// Export only. Script registration and runtime activation are deliberately left unchanged.
+pub fn export_unified_setup_to_dirs(
+    data_dir: &Path,
+    bettbox_dirs: &[PathBuf],
+    content: &str,
+) -> Result<Vec<PathBuf>, String> {
+    let local = data_dir.join("claudeguard-unified-setup.js");
+    write_text_atomic(&local, content)?;
+    if fs::read_to_string(&local).map_err(|_| "无法回读导出的脚本")? != content {
+        return Err("脚本回读校验失败".into());
+    }
+    let mut paths = vec![local];
+    for dir in bettbox_dirs {
+        let target = dir.join("scripts").join("claudeguard-unified-setup.js");
+        if dir.join("scripts").is_dir() && write_text_atomic(&target, content).is_ok() {
+            paths.push(target);
+        }
+    }
+    Ok(paths)
+}
+
+pub fn export_unified_setup(data_dir: &Path, content: &str) -> Result<Vec<PathBuf>, String> {
+    let dirs = bettbox_dirs_for_homes(&crate::process_win::user_home_dirs());
+    export_unified_setup_to_dirs(data_dir, &dirs, content)
+}
+
 /// 巡检 Bettbox / Mihomo 连接器实时状态（含策略组、延迟、端口、`find-process-mode` 及链式落地拓扑）。
 pub fn inspect_connector(
     override_cfg: Option<&CustomControllerOverride>,
@@ -2692,5 +2860,83 @@ mod tests {
         .is_some());
 
         let _ = fs::remove_dir_all(&tmp);
+    }
+}
+
+#[cfg(test)]
+mod unified_setup_tests {
+    use super::*;
+
+    fn slot() -> LandingSlotSecret {
+        LandingSlotSecret {
+            enabled: true,
+            server: "residential.example".into(),
+            port: 1080,
+            username: " user ".into(),
+            password: " pass ".into(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn discovers_concrete_nodes_outside_selected_group_and_excludes_policies() {
+        let nodes = parse_setup_nodes(
+            r#"{"proxies":{
+            "DIRECT":{"type":"Direct"},"REJECT":{"type":"Reject"},
+            "AI":{"type":"Selector","all":["node-a"]},
+            "automatic":{"type":"URLTest","all":["node-b"]},
+            "node-b":{"type":"Vless","history":[{"delay":21}]},
+            "node-a":{"type":"Shadowsocks"},
+            "residential":{"type":"Socks5"},"unknown":{"type":"mystery"}
+        }}"#,
+            &["residential".into()],
+        )
+        .unwrap();
+        assert_eq!(
+            nodes.iter().map(|n| n.name.as_str()).collect::<Vec<_>>(),
+            vec!["node-a", "node-b"]
+        );
+        assert_eq!(nodes[1].delay_ms, Some(21));
+        assert!(parse_setup_nodes("{}", &[]).is_err());
+    }
+
+    #[test]
+    fn renderer_validates_before_export_and_preserves_authentication_bytes() {
+        let names = vec!["Claude.exe".into(), "claude.exe".into()];
+        let js = generate_unified_setup_js("airport", &slot(), &names).unwrap();
+        assert!(js.contains(r#""username":" user ""#));
+        assert!(js.contains(r#""password":" pass ""#));
+        assert!(js.contains(r#""dialer-proxy":"airport""#));
+        assert!(js.contains(r#"const cgProcesses = ["Claude.exe"]"#));
+        assert!(!js.contains("/*__CG_PROXY__*/null"));
+        for process in ["C:\\Claude.exe", "a.exe,DIRECT", "bad\n.exe", ".exe"] {
+            assert!(generate_unified_setup_js("airport", &slot(), &[process.into()]).is_err());
+        }
+        assert!(generate_unified_setup_js("DIRECT", &slot(), &names).is_err());
+        let mut local = slot();
+        local.server = "::1".into();
+        assert!(generate_unified_setup_js("airport", &local, &names).is_err());
+    }
+
+    #[test]
+    fn export_is_isolated_and_preserves_existing_bettbox_configuration() {
+        let tmp = tempfile::tempdir().unwrap();
+        let data = tmp.path().join("guard");
+        let bb = tmp.path().join("bettbox");
+        fs::create_dir_all(bb.join("scripts")).unwrap();
+        fs::write(bb.join("config.json"), "original config").unwrap();
+        fs::write(bb.join("scripts/original.js"), "original script").unwrap();
+        let js = generate_unified_setup_js("airport", &slot(), &["Claude.exe".into()]).unwrap();
+        let paths = export_unified_setup_to_dirs(&data, &[bb.clone()], &js).unwrap();
+        assert_eq!(paths.len(), 2);
+        assert_eq!(fs::read_to_string(&paths[0]).unwrap(), js);
+        assert_eq!(
+            fs::read_to_string(bb.join("config.json")).unwrap(),
+            "original config"
+        );
+        assert_eq!(
+            fs::read_to_string(bb.join("scripts/original.js")).unwrap(),
+            "original script"
+        );
     }
 }

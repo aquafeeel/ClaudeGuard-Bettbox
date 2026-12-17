@@ -1,7 +1,9 @@
 //! Named Pipe wire protocol (`PipeRequest` / `PipeResponse`) and 4-byte LE framing.
 
 use crate::config::Config;
-use crate::model::{LandingSlotInput, LogEntry, OnboardingProbeResult, PolicyPreset};
+use crate::model::{
+    LandingSlotInput, LogEntry, MihomoNodeInfo, OnboardingProbeResult, PolicyPreset,
+};
 use crate::snapshot::GuardSnapshot;
 use crate::state::OperationReceipt;
 use serde::de::DeserializeOwned;
@@ -130,6 +132,12 @@ pub enum PipeRequest {
     SaveBettboxLandingSlot {
         slot: LandingSlotInput,
     },
+    DiscoverBettboxSetup,
+    ApplyBettboxSetup {
+        relay_node: String,
+        slot: LandingSlotInput,
+        process_names: Vec<String>,
+    },
     ImportBettboxLandingSlots,
     FixBettboxProcessMode,
     ExportBettboxOverrideScript,
@@ -140,6 +148,10 @@ pub enum PipeRequest {
 #[serde(tag = "status", rename_all = "snake_case")]
 #[allow(clippy::large_enum_variant)]
 pub enum PipeResponse {
+    BettboxSetup {
+        nodes: Vec<MihomoNodeInfo>,
+        note: String,
+    },
     Snapshot {
         snapshot: Box<GuardSnapshot>,
     },
@@ -468,6 +480,45 @@ mod tests {
     }
 
     #[test]
+    fn unified_setup_requests_and_discovery_roundtrip() {
+        let requests = [
+            PipeRequest::DiscoverBettboxSetup,
+            PipeRequest::ApplyBettboxSetup {
+                relay_node: "airport".into(),
+                slot: LandingSlotInput {
+                    slot: "A".into(),
+                    name: "Residential".into(),
+                    enabled: true,
+                    server: "residential.example".into(),
+                    port: 1080,
+                    username: "user".into(),
+                    password: Some("password".into()),
+                    clear_password: false,
+                    udp: false,
+                },
+                process_names: vec!["Claude.exe".into()],
+            },
+        ];
+        for req in requests {
+            assert_eq!(
+                decode_frame::<PipeRequest>(&encode_frame(&req).unwrap()).unwrap(),
+                req
+            );
+        }
+        let response = PipeResponse::BettboxSetup {
+            nodes: vec![MihomoNodeInfo {
+                name: "airport".into(),
+                delay_ms: Some(42),
+            }],
+            note: "read only".into(),
+        };
+        assert_eq!(
+            decode_frame::<PipeResponse>(&encode_frame(&response).unwrap()).unwrap(),
+            response
+        );
+    }
+
+    #[test]
     fn frame_codec_enforces_le_length_and_4mib_cap() {
         let resp = PipeResponse::OnboardingProbe {
             probe: OnboardingProbeResult {
@@ -494,16 +545,12 @@ mod tests {
         assert_eq!(read_back, resp);
 
         // Partial frame in try_decode_frame
-        assert!(
-            try_decode_frame::<PipeResponse>(&buf[..3])
-                .expect("short header")
-                .is_none()
-        );
-        assert!(
-            try_decode_frame::<PipeResponse>(&buf[..buf.len() - 1])
-                .expect("short body")
-                .is_none()
-        );
+        assert!(try_decode_frame::<PipeResponse>(&buf[..3])
+            .expect("short header")
+            .is_none());
+        assert!(try_decode_frame::<PipeResponse>(&buf[..buf.len() - 1])
+            .expect("short body")
+            .is_none());
 
         // Exact frame rejects trailing bytes
         buf.push(b' ');

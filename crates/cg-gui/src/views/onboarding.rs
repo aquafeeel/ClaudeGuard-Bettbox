@@ -32,7 +32,13 @@ pub fn render_onboarding_modal(
 ) -> gpui::Stateful<Div> {
     let ctrl_r = ctrl.read(cx);
     let mask = ctrl_r.privacy_mask;
-    let selected = ctrl_r.drafts.onboarding_strategy;
+    let setup_flow = ctrl_r.setup.use_selection_for_onboarding;
+    let setup_expected = ctrl_r.setup.expected_ip.clone();
+    let selected = if setup_flow {
+        OnboardingStrategy::StrictStaticIp
+    } else {
+        ctrl_r.drafts.onboarding_strategy
+    };
     let probe = ctrl_r.onboarding_probe.clone();
     let loading = ctrl_r.onboarding_loading;
     let submitting = ctrl_r.onboarding_submitting;
@@ -45,6 +51,7 @@ pub fn render_onboarding_modal(
     let cidr_in = ctrl_r.inputs.onboarding_cidr.clone();
     let reg_in = ctrl_r.inputs.onboarding_regions.clone();
 
+    let ctrl_back_setup = ctrl.clone();
     let ctrl_skip = ctrl.clone();
     let ctrl_done = ctrl.clone();
     let ctrl_start_svc = ctrl.clone();
@@ -145,108 +152,113 @@ pub fn render_onboarding_modal(
         "保护仅针对受管软件。出口不符合规则或代理中断时，会按故障设置停止它们联网，可能关闭受管进程。其他软件不受这条规则影响。"
     };
 
-    let radio_cards = options.into_iter().map(|opt| {
-        let strat = opt.strategy;
-        let active = strat == selected;
-        let ctrl_opt = ctrl.clone();
-        let raw_title = if opt.recommended {
-            opt.title
-                .strip_prefix("推荐：")
-                .or_else(|| opt.title.strip_prefix("推荐:"))
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .unwrap_or(&opt.title)
-        } else {
-            opt.title.as_str()
-        };
-        let title = if mask {
-            crate::protocol::mask_ips_in_text(raw_title)
-        } else {
-            raw_title.to_string()
-        };
-        let sub = if mask {
-            crate::protocol::mask_ips_in_text(&opt.subtitle)
-        } else {
-            opt.subtitle.clone()
-        };
+    let radio_cards = options
+        .into_iter()
+        .filter(move |opt| !setup_flow || opt.strategy == OnboardingStrategy::StrictStaticIp)
+        .map(|opt| {
+            let strat = opt.strategy;
+            let active = strat == selected;
+            let ctrl_opt = ctrl.clone();
+            let raw_title = if opt.recommended {
+                opt.title
+                    .strip_prefix("推荐：")
+                    .or_else(|| opt.title.strip_prefix("推荐:"))
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(&opt.title)
+            } else {
+                opt.title.as_str()
+            };
+            let title = if mask {
+                crate::protocol::mask_ips_in_text(raw_title)
+            } else {
+                raw_title.to_string()
+            };
+            let sub = if mask {
+                crate::protocol::mask_ips_in_text(&opt.subtitle)
+            } else {
+                opt.subtitle.clone()
+            };
 
-        let hover_bg = p.sidebar_hover_bg;
-        div()
-            .id(gpui::ElementId::Name(format!("onb-opt-{strat:?}").into()))
-            .flex()
-            .flex_col()
-            .gap(px(4.))
-            .p(px(12.))
-            .rounded(px(12.))
-            .cursor_pointer()
-            .when(active, |d| {
-                d.bg(rgb(p.accent_soft_bg))
-                    .border_1()
-                    .border_color(rgb(p.accent_soft_border))
-            })
-            .when(!active, |d| {
-                d.bg(rgb(p.inset_bg))
-                    .border_1()
-                    .border_color(rgb(p.inset_border))
-                    .hover(move |s| s.bg(rgb(hover_bg)))
-            })
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(8.))
-                            .child(
-                                div()
-                                    .w(px(14.))
-                                    .h(px(14.))
-                                    .rounded(px(999.))
-                                    .border_2()
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .border_color(rgb(if active {
-                                        p.primary_btn_bg
-                                    } else {
-                                        p.line_strong
-                                    }))
-                                    .when(active, |d| d.child(status_dot(p.primary_btn_bg, 6.0))),
-                            )
-                            .child(
-                                div()
-                                    .text_size(px(13.))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(rgb(p.text_primary))
-                                    .child(title),
-                            ),
-                    )
-                    .when(opt.recommended, |d| {
-                        d.child(status_pill("推荐", BadgeTone::Pass, p))
+            let hover_bg = p.sidebar_hover_bg;
+            div()
+                .id(gpui::ElementId::Name(format!("onb-opt-{strat:?}").into()))
+                .flex()
+                .flex_col()
+                .gap(px(4.))
+                .p(px(12.))
+                .rounded(px(12.))
+                .cursor_pointer()
+                .when(active, |d| {
+                    d.bg(rgb(p.accent_soft_bg))
+                        .border_1()
+                        .border_color(rgb(p.accent_soft_border))
+                })
+                .when(!active, |d| {
+                    d.bg(rgb(p.inset_bg))
+                        .border_1()
+                        .border_color(rgb(p.inset_border))
+                        .hover(move |s| s.bg(rgb(hover_bg)))
+                })
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(8.))
+                                .child(
+                                    div()
+                                        .w(px(14.))
+                                        .h(px(14.))
+                                        .rounded(px(999.))
+                                        .border_2()
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .border_color(rgb(if active {
+                                            p.primary_btn_bg
+                                        } else {
+                                            p.line_strong
+                                        }))
+                                        .when(active, |d| {
+                                            d.child(status_dot(p.primary_btn_bg, 6.0))
+                                        }),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(13.))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(rgb(p.text_primary))
+                                        .child(title),
+                                ),
+                        )
+                        .when(opt.recommended, |d| {
+                            d.child(status_pill("推荐", BadgeTone::Pass, p))
+                        }),
+                )
+                .child(
+                    div()
+                        .pl(px(22.))
+                        .text_size(px(11.5))
+                        .line_height(px(16.5))
+                        .text_color(rgb(p.text_secondary))
+                        .child(sub),
+                )
+                .on_mouse_up(
+                    MouseButton::Left,
+                    cx.listener(move |_, _, _, cx| {
+                        ctrl_opt.update(cx, |c, cx| {
+                            c.drafts.onboarding_strategy = strat;
+                            c.onboarding_error = None;
+                            cx.notify();
+                        });
                     }),
-            )
-            .child(
-                div()
-                    .pl(px(22.))
-                    .text_size(px(11.5))
-                    .line_height(px(16.5))
-                    .text_color(rgb(p.text_secondary))
-                    .child(sub),
-            )
-            .on_mouse_up(
-                MouseButton::Left,
-                cx.listener(move |_, _, _, cx| {
-                    ctrl_opt.update(cx, |c, cx| {
-                        c.drafts.onboarding_strategy = strat;
-                        c.onboarding_error = None;
-                        cx.notify();
-                    });
-                }),
-            )
-    });
+                )
+        });
 
     div()
         .id("onboarding-backdrop")
@@ -268,6 +280,12 @@ pub fn render_onboarding_modal(
                 .overflow_y_scroll()
                 .p(px(18.))
                 .gap(px(10.))
+                .when(setup_flow, |d| d.child(
+                    div().text_size(px(12.)).child(format!("住宅固定 IP 核对 · {}。仅在探测出口一致后保存严格 IP 规则。应用真实出口仍需后续验证。", if mask { mask_ip_str(&setup_expected) } else { setup_expected }))
+                ).child(action_button("onb-back-setup", "返回 Bettbox 设置", ButtonKind::Secondary, !submitting && !loading, p)
+                    .when(!submitting && !loading, |button| button.on_mouse_up(MouseButton::Left, cx.listener(move |_, _, _, cx| {
+                        ctrl_back_setup.update(cx, |c, cx| { c.setup.use_selection_for_onboarding = false; c.open_setup_modal(cx); });
+                    })))))
                 .border_color(rgb(p.line_strong))
                 .shadow(float_shadow(p))
                 .child(

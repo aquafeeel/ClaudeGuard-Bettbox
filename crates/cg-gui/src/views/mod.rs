@@ -9,3 +9,5 @@ pub mod plugins_modal;
 pub mod shared;
 pub mod targets;
 pub mod updates;
+
+pub mod setup;

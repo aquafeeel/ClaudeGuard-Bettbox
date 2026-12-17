@@ -36,6 +36,7 @@ pub fn is_readonly_pipe_request(req: &PipeRequest) -> bool {
     matches!(
         req,
         PipeRequest::GetSnapshot
+            | PipeRequest::DiscoverBettboxSetup
             | PipeRequest::CheckLaunchGate { .. }
             | PipeRequest::QueryLogs { .. }
     )

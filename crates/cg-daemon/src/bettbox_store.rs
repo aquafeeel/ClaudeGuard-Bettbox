@@ -64,6 +64,23 @@ fn decrypt_field(enc: &str) -> Option<String> {
         .filter(|s| !s.is_empty())
 }
 
+// SOCKS authentication bytes are significant. Controller fields retain their existing normalization.
+fn encrypt_landing_password(plain: &str) -> Result<String, String> {
+    if plain.is_empty() {
+        return Ok(String::new());
+    }
+    protect_str_base64(plain, DpapiScope::LocalMachine)
+        .map_err(|e| format!("DPAPI 加密住宅凭据失败：{e}"))
+}
+
+fn decrypt_landing_password(enc: &str) -> Option<String> {
+    if enc.is_empty() {
+        None
+    } else {
+        unprotect_str_base64(enc).ok()
+    }
+}
+
 /// 线程安全的 Bettbox 连接器 DPAPI 凭据管理器。
 pub struct BettboxStore {
     path: PathBuf,
@@ -242,7 +259,7 @@ impl BettboxStore {
                         server: saved.server.clone(),
                         port: if saved.port == 0 { 443 } else { saved.port },
                         username: saved.username.clone(),
-                        password: decrypt_field(&saved.password_enc).unwrap_or_default(),
+                        password: decrypt_landing_password(&saved.password_enc).unwrap_or_default(),
                         udp: saved.udp,
                     }
                 } else {
@@ -267,7 +284,7 @@ impl BettboxStore {
             input.name.trim().to_string()
         };
         let server = input.server.trim().to_string();
-        let username = input.username.trim().to_string();
+        let username = input.username.clone();
         let port = input.port;
 
         if input.enabled {
@@ -312,11 +329,11 @@ impl BettboxStore {
         let next_pwd_enc = if input.clear_password {
             String::new()
         } else if let Some(raw_pwd) = input.password {
-            let trimmed = raw_pwd.trim();
+            let trimmed = raw_pwd.as_str();
             if trimmed.is_empty() {
                 existing_pwd_enc
             } else {
-                encrypt_field(trimmed)?
+                encrypt_landing_password(trimmed)?
             }
         } else {
             existing_pwd_enc
@@ -395,7 +412,7 @@ impl BettboxStore {
                     && !cg_platform::bettbox_win::is_placeholder_landing_server(&src.server)
                     && src.port > 0;
                 let pwd_enc = if is_active && !src.password.trim().is_empty() {
-                    encrypt_field(&src.password)?
+                    encrypt_landing_password(&src.password)?
                 } else {
                     String::new()
                 };
@@ -417,7 +434,7 @@ impl BettboxStore {
                     },
                     port: if is_active { src.port } else { 443 },
                     username: if is_active {
-                        src.username.trim().to_string()
+                        src.username.clone()
                     } else {
                         String::new()
                     },
@@ -439,6 +456,30 @@ mod tests {
     use super::*;
 
     #[cfg(windows)]
+    #[test]
+    fn landing_credentials_preserve_significant_whitespace() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = BettboxStore::load(dir.path());
+        store
+            .save_landing_slot(LandingSlotInput {
+                slot: "A".into(),
+                name: "residence".into(),
+                enabled: true,
+                server: "residential.example".into(),
+                port: 1080,
+                username: " user ".into(),
+                password: Some(" pass ".into()),
+                clear_password: false,
+                udp: false,
+            })
+            .unwrap();
+        let slots = BettboxStore::load(dir.path()).secret_landing_slots();
+        assert_eq!(slots[0].username, " user ");
+        assert_eq!(slots[0].password, " pass ");
+        let disk = fs::read_to_string(dir.path().join(BETTBOX_STORE_FILE)).unwrap();
+        assert!(!disk.contains(" pass "));
+    }
+
     #[test]
     fn bettbox_store_dpapi_roundtrip_and_loopback_validation() {
         let dir = tempfile::tempdir().unwrap();
