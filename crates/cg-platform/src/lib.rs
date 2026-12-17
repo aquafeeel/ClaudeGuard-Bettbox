@@ -17,6 +17,7 @@ pub mod bettbox_win;
 pub(crate) mod com;
 pub mod crypto_win;
 pub mod env_win;
+pub mod egress_win;
 pub mod firewall_com;
 pub mod leak_shield_win;
 pub mod mihomo_win;

@@ -31,7 +31,7 @@ pub const LANDING_SLOT_CODES: [&str; 5] = ["A", "B", "C", "D", "E"];
 pub const MAX_RELAY_RETRIES_PER_LANDING: usize = 2;
 
 /// 内置 Bettbox 链式覆写黄金模板版本号（用于检测本地覆写脚本是否落后于最新防直连规则）。
-pub const BETTBOX_TEMPLATE_VERSION: &str = "2026112601";
+pub const BETTBOX_TEMPLATE_VERSION: &str = "2026121801";
 
 const BETTBOX_CHAIN_TEMPLATE_JS: &str = include_str!("../assets/bettbox-chain-template.js");
 const TEMPLATE_SLOTS_START: &str = "/*__CLAUDEGUARD_LANDING_TEMPLATES__*/";
@@ -1520,9 +1520,12 @@ pub fn inspect_bettbox_script_sync_needed_in_dirs(
 
     for path in candidate_files {
         if let Ok(raw) = fs::read_to_string(&path) {
-            if !raw.contains(BETTBOX_TEMPLATE_VERSION) || !raw.contains("aiGuardPriorityRules") {
+            if !raw.contains(BETTBOX_TEMPLATE_VERSION)
+                || !raw.contains("aiGuardPriorityRules")
+                || !raw.contains("fixedLandingTemplate")
+            {
                 return Some(format!(
-                    "检测到已导出的覆写脚本可升级至 v{BETTBOX_TEMPLATE_VERSION}（AI 进程最高防直连优先级），请重新点击「生成并同步 Bettbox 脚本」"
+                    "检测到已导出的覆写脚本可升级至 v{BETTBOX_TEMPLATE_VERSION}（AI 固定住宅出口与故障拒绝），请重新点击「生成并同步 Bettbox 脚本」"
                 ));
             }
         }
@@ -1530,9 +1533,9 @@ pub fn inspect_bettbox_script_sync_needed_in_dirs(
 
     if has_active_slots && last_exported_version.trim() != BETTBOX_TEMPLATE_VERSION {
         for bb_dir in bettbox_dirs {
-            if active_chain_script_lacks_priority_guard(bb_dir) {
+            if active_chain_script_lacks_fixed_guard(bb_dir) {
                 return Some(format!(
-                    "检测到当前 Bettbox 链式脚本缺少 AI 进程最高优先级防直连规则（v{BETTBOX_TEMPLATE_VERSION}），建议点击「生成并同步 Bettbox 脚本」生成最新防护脚本"
+                    "检测到当前 Bettbox 链式脚本缺少 AI 固定住宅出口与故障拒绝规则（v{BETTBOX_TEMPLATE_VERSION}），建议点击「生成并同步 Bettbox 脚本」生成最新防护脚本"
                 ));
             }
         }
@@ -1541,7 +1544,7 @@ pub fn inspect_bettbox_script_sync_needed_in_dirs(
     None
 }
 
-fn active_chain_script_lacks_priority_guard(bettbox_dir: &Path) -> bool {
+fn active_chain_script_lacks_fixed_guard(bettbox_dir: &Path) -> bool {
     let cfg_path = bettbox_dir.join("config.json");
     let Ok(cfg_raw) = fs::read_to_string(&cfg_path) else {
         return false;
@@ -1599,7 +1602,12 @@ fn active_chain_script_lacks_priority_guard(bettbox_dir: &Path) -> bool {
     });
 
     match content_opt {
-        Some(js) => js.contains("landingTemplates") && !js.contains("aiGuardPriorityRules"),
+        Some(js) => {
+            js.contains("landingTemplates")
+                && (!js.contains(BETTBOX_TEMPLATE_VERSION)
+                    || !js.contains("aiGuardPriorityRules")
+                    || !js.contains("fixedLandingTemplate"))
+        }
         None => false,
     }
 }
@@ -2657,6 +2665,21 @@ mod tests {
         fs::write(
             tmp.join("scripts").join("claudeguard-ai-guard.js"),
             "// @version 2026112003\nconst landingTemplates = [];\n",
+        )
+        .unwrap();
+        assert!(inspect_bettbox_script_sync_needed_in_dirs(
+            &data_tmp,
+            std::slice::from_ref(&tmp),
+            true,
+            false,
+            BETTBOX_TEMPLATE_VERSION,
+        )
+        .is_some());
+
+        // A version stamp and the legacy priority marker alone do not prove fixed routing.
+        fs::write(
+            tmp.join("scripts").join("claudeguard-ai-guard.js"),
+            format!("// @version {BETTBOX_TEMPLATE_VERSION}\nconst landingTemplates = [];\n// aiGuardPriorityRules\n"),
         )
         .unwrap();
         assert!(inspect_bettbox_script_sync_needed_in_dirs(

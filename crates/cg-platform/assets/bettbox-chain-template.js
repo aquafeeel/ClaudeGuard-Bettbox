@@ -5,7 +5,7 @@
  * ClaudeGuard × Bettbox 链式落地增强版（由 ClaudeGuard 可视化表单自动渲染生成）
  */
 
-// @version 2026112601
+// @version 2026121801
 const Compatible_With_Bettbox = { ruleOptionsEnable: true };
 
 const ruleOptionsEnable = {
@@ -785,7 +785,27 @@ function isActiveLandingTemplate(template) {
   return Boolean(String(template.name ?? '').trim());
 }
 
-const activeLandingTemplates = landingTemplates.filter(isActiveLandingTemplate);
+// 首个启用槽位是固定出口，无效时拒绝连接，禁止自动跳到其他住宅 IP。
+const fixedLandingTemplate = landingTemplates.find((template) => template && template.enabled !== false);
+const aiProtectionEnabled = () => ruleOptionsEnable.AI || Boolean(fixedLandingTemplate);
+const landingReservedNames = new Set([
+  'GLOBAL', 'DIRECT', 'REJECT', 'REJECT-DROP', 'PASS', 'PASS-RULE', 'COMPATIBLE',
+  '默认代理', '直连', '其他节点', '其他节点-自动选择',
+  ...serviceConfigs.map((svc) => svc.name),
+  ...allRegionDefinitions.flatMap((region) => [region.name, `${region.name}-自动选择`]),
+  ...directProxies.map((proxy) => proxy.name),
+  ...landingTemplates.flatMap((template) =>
+    [...allRegionDefinitions.map((region) => region.name), '其他节点'].map((name) => `${name}-${template.slot}`)),
+]);
+function hasSafeLandingNames(template) {
+  const names = [template.name, template.group];
+  if (names.some((name) => typeof name !== 'string' || !name.trim() || landingReservedNames.has(name))) return false;
+  if (template.name === template.group) return false;
+  return !landingTemplates.some((other) => other !== template && other.enabled !== false &&
+    (other.slot === template.slot || names.includes(other.name) || names.includes(other.group)));
+}
+const activeLandingTemplates = landingTemplates.filter((template) =>
+  isActiveLandingTemplate(template) && hasSafeLandingNames(template));
 
 const builtInReservedNames = [
   'GLOBAL',
@@ -1141,17 +1161,25 @@ function insertRegionSlotGroups(orderedGroups, generatedRegionGroups, slotGroups
 }
 
 function attachLandingNodes(orderedGroups, landingProxies, landingGroups, regionGroupNames) {
+  // 仅保留固定住宅节点。生成关闭、配置无效或节点缺失时保持 AI 组并显式 REJECT。
+  if (fixedLandingTemplate) {
+    const fixedProxy = landingProxies.find((proxy) => proxy.name === fixedLandingTemplate.name &&
+      proxy['dialer-proxy'] === fixedLandingTemplate.group);
+    const target = fixedProxy ? fixedProxy.name : 'REJECT';
+    for (const group of orderedGroups) {
+      if (group.name !== 'AI') continue;
+      group.proxies = [target];
+      group['default-selected'] = target;
+      group['empty-fallback'] = 'REJECT';
+    }
+  }
   if (landingProxies.length === 0) return orderedGroups;
   const skip = new Set([...landingGroups.map((group) => group.name), ...regionGroupNames]);
   const landingNames = landingProxies.map((proxy) => proxy.name);
   for (const group of orderedGroups) {
     if (group.type !== 'select' || skip.has(group.name)) continue;
     const missing = landingNames.filter((name) => !group.proxies.includes(name));
-    if (group.name === 'AI') {
-      // AI 组优先将静态落地置顶并默认选中第一个有效落地，防首次导入误走共享节点
-      group.proxies = [...missing, ...group.proxies];
-      group['default-selected'] = landingNames[0];
-    } else {
+    if (group.name !== 'AI' || !fixedLandingTemplate) {
       group.proxies = [...group.proxies, ...missing];
     }
   }
@@ -1286,17 +1314,20 @@ function buildFunctionalGroups(filteredProxies, generatedRegionGroups) {
       hidden: true,
     };
 
+    const aiService = aiProtectionEnabled() ? serviceConfigs.find((svc) => svc.name === 'AI') : null;
+    if (aiService) Object.assign(finalRuleProviders, aiService.providers);
     return {
       orderedGroups: [
         defaultGroup,
+        ...(aiService ? [{ ...aiService.baseOption, name: 'AI', icon: aiService.icon, proxies: ['默认代理'] }] : []),
         ...(autoSelectGroupEnabled ? [autoSelectGroup] : []),
         ...(adBlockGroup ? [adBlockGroup] : []),
         directGroup,
       ],
-      functionalRules: [],
-      functionalIpRules: [],
+      functionalRules: aiService ? [...aiService.rules] : [],
+      functionalIpRules: aiService ? [...aiService.ipRules] : [],
       priorityRules,
-      dnsPolicyGroups: [],
+      dnsPolicyGroups: aiService ? [['ai', 'AI']] : [],
       finalRuleProviders,
     };
   }
@@ -1317,7 +1348,7 @@ function buildFunctionalGroups(filteredProxies, generatedRegionGroups) {
   services.splice(anchorIndex < 0 ? services.length : anchorIndex, 0, ...buildCustomServices(reservedNames));
 
   for (const svc of sortByGroupOrder(services)) {
-    if (!svc.custom && !ruleOptionsEnable[svc.name]) continue;
+    if (!svc.custom && !(svc.name === 'AI' ? aiProtectionEnabled() : ruleOptionsEnable[svc.name])) continue;
 
     (svc.priority ? priorityRules : functionalRules).push(...(svc.rules || []));
     functionalIpRules.push(...(svc.ipRules || []));
@@ -1852,11 +1883,20 @@ function main(config) {
   ];
   newConfig['rule-providers'] = finalRuleProviders;
 
+  const protectedAiRules = fixedLandingTemplate
+    ? [...serviceConfigs.find((svc) => svc.name === 'AI').rules,
+      ...serviceConfigs.find((svc) => svc.name === 'AI').ipRules]
+    : [];
   newConfig.rules = [
+    ...(fixedLandingTemplate ? [
+      ...(ruleOptionsEnable.禁用内核QUIC流量 ? blockQuicRules : []),
+      ...aiGuardPriorityRules,
+      ...protectedAiRules,
+    ] : []),
     ...prefixRules,
-    ...(ruleOptionsEnable.禁用内核QUIC流量 ? blockQuicRules : []),
+    ...(!fixedLandingTemplate && ruleOptionsEnable.禁用内核QUIC流量 ? blockQuicRules : []),
+    ...(!fixedLandingTemplate && aiProtectionEnabled() ? aiGuardPriorityRules : []),
     ...priorityRules,
-    ...(ruleOptionsEnable.AI ? aiGuardPriorityRules : []),
     ...directRules,
     ...functionalRules,
     'RULE-SET,geolocation-!cn,默认代理',

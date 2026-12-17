@@ -745,6 +745,12 @@ pub trait RecoveryExecutor: Send + Sync {
     /// Removes all managed ClaudeGuard firewall rules, returning count removed.
     fn clear_all_managed_firewall_rules(&self) -> Result<usize, String>;
 
+    /// Explicit user restore only. Removes persistent strict-egress rules and verifies absence.
+    /// Generic startup/WAL recovery must leave these rules installed.
+    fn clear_strict_egress_rules(&self) -> Result<usize, String> {
+        Err("strict-egress cleanup is unsupported by this recovery executor".into())
+    }
+
     /// Re-enables a physical/virtual network adapter identified by its stable Windows GUID.
     fn enable_nic_by_guid(&self, guid: &str, name_hint: &str) -> Result<(), String>;
 
@@ -798,6 +804,22 @@ impl PlatformRecoveryExecutor {
 }
 
 impl RecoveryExecutor for PlatformRecoveryExecutor {
+    fn clear_strict_egress_rules(&self) -> Result<usize, String> {
+        let report = self
+            .driver
+            .firewall()
+            .remove_strict_egress()
+            .map_err(|err| err.to_string())?;
+        if report.clean() {
+            Ok(report.removed)
+        } else {
+            Err(format!(
+                "strict-egress cleanup incomplete (query_ok={}, remaining={})",
+                report.query_ok, report.remaining
+            ))
+        }
+    }
+
     fn list_managed_firewall_rules(&self) -> Result<Vec<String>, String> {
         match self.driver.firewall().enumerate_rules("ClaudeGuard") {
             Ok(records) => Ok(records
@@ -1265,6 +1287,7 @@ pub(crate) mod tests {
     #[derive(Default)]
     pub(crate) struct MockRecoveryState {
         pub firewall_rules: Vec<String>,
+        pub strict_egress_rules: Vec<String>,
         pub disabled_nics: Vec<String>,
         pub current_tz: String,
         pub location: Option<(String, String)>,
@@ -1272,6 +1295,7 @@ pub(crate) mod tests {
         pub fail_list_rules: bool,
         pub fail_remove_rule: Option<String>,
         pub fail_enable_nic: Option<String>,
+        pub fail_strict_cleanup: bool,
     }
 
     pub(crate) struct MockRecoveryExecutor {
@@ -1287,6 +1311,17 @@ pub(crate) mod tests {
     }
 
     impl RecoveryExecutor for MockRecoveryExecutor {
+        fn clear_strict_egress_rules(&self) -> Result<usize, String> {
+            let mut st = self.state.lock().unwrap();
+            st.calls.push("clear_strict_egress_rules".into());
+            if st.fail_strict_cleanup {
+                return Err("mock strict-egress readback failed".into());
+            }
+            let removed = st.strict_egress_rules.len();
+            st.strict_egress_rules.clear();
+            Ok(removed)
+        }
+
         fn list_managed_firewall_rules(&self) -> Result<Vec<String>, String> {
             let mut st = self.state.lock().unwrap();
             st.calls.push("list_managed_firewall_rules".to_string());

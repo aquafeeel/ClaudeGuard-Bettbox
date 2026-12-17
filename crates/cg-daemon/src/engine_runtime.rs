@@ -730,7 +730,14 @@ impl RealEngineActor {
         engine.timeline = timeline;
 
         let disarmed_reason = disarm::read_disarmed(&data_dir).ok().flatten();
+        let mut strict_cleanup_error = None;
         if disarmed_reason.is_some() {
+            match driver.firewall().remove_strict_egress() {
+                Ok(report) if report.clean() => {}
+                Err(PlatformError::Unsupported { .. })
+                    if !engine.config.strict_static_protection_active() => {}
+                result => strict_cleanup_error = Some(format!("显式解除保护的严格出口规则清理未核验：{result:?}")),
+            }
             if caps.app_quarantine {
                 let _ = leak_shield_win::clear_leak_shield();
             }
@@ -755,6 +762,10 @@ impl RealEngineActor {
             now,
         );
         engine = next_engine;
+        if let Some(err) = strict_cleanup_error {
+            engine.last_error = err.clone();
+            engine.push_log(now, LogLevel::Warn, "strict_egress", &err);
+        }
 
         let process_scanner = Arc::new(ProcessScanner::new(Duration::from_secs(5)));
         let init_procs = if caps.process_guard {
@@ -995,6 +1006,7 @@ impl RealEngineActor {
                 );
             }
         }
+        let _ = actor.ensure_strict_egress(true, now);
         if actor.engine.lifecycle == Lifecycle::Armed
             && actor.engine.config.strict_static_protection_active()
             && actor.engine.protection == ProtectionState::Pending
@@ -1016,6 +1028,96 @@ impl RealEngineActor {
     fn with_leak_shield_syncer(mut self, syncer: LeakShieldSyncFn) -> Self {
         self.leak_shield_syncer = syncer;
         self
+    }
+
+    // Persistent strict rules are independent of the temporary quarantine WAL.
+    // COM protects non-loopback egress, it cannot authenticate a loopback listener.
+    fn strict_egress_for_config(&self, cfg: &Config, apply: bool) -> Result<(), String> {
+        if !cfg.strict_static_protection_active() {
+            return Ok(());
+        }
+        if !matches!(cfg.proxy_host.trim(), "127.0.0.1" | "::1" | "[::1]" | "localhost") {
+            return Err("严格出口要求本机 loopback 代理地址".into());
+        }
+        if cfg.proxy_port == 0 {
+            return Err("严格出口要求非零本机代理端口".into());
+        }
+        let mut programs = Vec::new();
+        for agent in &cfg.guarded_agents {
+            for path in self.driver.discover_agent_exes(agent).map_err(|e| e.to_string())? {
+                if !programs.contains(&path) {
+                    programs.push(path);
+                }
+            }
+        }
+        if cfg.kill_cli_on_fail {
+            for cli in paired_clis_for_agents(&cfg.guarded_agents) {
+                for path in self.driver.discover_cli_exes(cli).map_err(|e| e.to_string())? {
+                    if !programs.contains(&path) {
+                        programs.push(path);
+                    }
+                }
+            }
+        }
+        if programs.is_empty() {
+            return Err("严格出口未发现可核验的受保护应用程序".into());
+        }
+        let fw = self.driver.firewall();
+        if apply {
+            let coverage = fw.apply_strict_egress(&programs, cfg.proxy_port)
+                .map_err(|e| e.to_string())?;
+            if !coverage.complete() {
+                return Err(format!("严格出口安装不完整：{}", coverage.summary()));
+            }
+        }
+        let coverage = fw.verify_strict_egress(&programs, cfg.proxy_port)
+            .map_err(|e| e.to_string())?;
+        if !coverage.complete() {
+            return Err(format!("严格出口核验不完整：{}", coverage.summary()));
+        }
+        Ok(())
+    }
+
+    fn hold_strict_egress_failure(&mut self, error: String, now: u64) {
+        // Re-establish the app hold before publishing failure. Never remove persistent rules.
+        for agent in &self.engine.config.guarded_agents {
+            match self.driver.discover_agent_exes(agent) {
+                Ok(exes) if !exes.is_empty() => {
+                    if firewall_com::quarantine_agent(self.driver.firewall(), agent, &exes)
+                        .map_or(true, |coverage| !coverage.complete())
+                    {
+                        let _ = self.driver.kill_gui_agent(agent);
+                    }
+                }
+                _ => { let _ = self.driver.kill_gui_agent(agent); }
+            }
+        }
+        if self.engine.config.kill_cli_on_fail {
+            for cli in paired_clis_for_agents(&self.engine.config.guarded_agents) {
+                let _ = self.driver.kill_cli_agent(cli);
+            }
+        }
+        self.engine.protection = ProtectionState::Degraded;
+        self.engine.checking = false;
+        self.engine.active_round = None;
+        self.engine.strict_recovery_passes = 0;
+        self.engine.last_error = format!("严格出口保护失败，保持应用隔离：{error}");
+        self.engine.launch_error = self.engine.last_error.clone();
+        self.mutation_error = Some(self.engine.last_error.clone());
+        self.engine.push_log(now, LogLevel::Warn, "strict_egress", &self.engine.last_error.clone());
+    }
+
+    fn ensure_strict_egress(&mut self, apply: bool, now: u64) -> Result<(), String> {
+        if self.engine.lifecycle != Lifecycle::Armed {
+            return Ok(());
+        }
+        match self.strict_egress_for_config(&self.engine.config, apply) {
+            Ok(()) => Ok(()),
+            Err(err) => {
+                self.hold_strict_egress_failure(err.clone(), now);
+                Err(err)
+            }
+        }
     }
 
     fn sync_leak_shield_rules(&mut self, now: u64) -> Result<OperationReceipt, PlatformError> {
@@ -1168,7 +1270,11 @@ impl RealEngineActor {
                 }
             }
         }
-        if changed_guarded.is_empty() || !self.driver.capabilities().app_quarantine {
+        if changed_guarded.is_empty() {
+            return;
+        }
+        if self.ensure_strict_egress(true, now).is_err()
+            || !self.driver.capabilities().app_quarantine {
             return;
         }
 
@@ -1357,6 +1463,9 @@ impl RealEngineActor {
                     enforce_access_path,
                     skip_network_probes,
                 } => {
+                    if self.ensure_strict_egress(true, now).is_err() {
+                        continue;
+                    }
                     let job = ProbeJob {
                         cfg: self.engine.config.clone(),
                         cfg_rev,
@@ -1461,7 +1570,9 @@ impl RealEngineActor {
                 EffectCommand::PersistConfig {
                     config,
                     target_cfg_rev: _,
-                } => match self.config_store.save_verified(&config) {
+                } => match (if self.engine.lifecycle == Lifecycle::Armed {
+                    self.strict_egress_for_config(&config, true)
+                } else { Ok(()) }).and_then(|_| self.config_store.save_verified(&config)) {
                     Ok(saved) => {
                         self.step_and_run(
                             EngineEvent::ConfigPersisted {
@@ -1473,6 +1584,9 @@ impl RealEngineActor {
                         );
                     }
                     Err(err) => {
+                        if config.strict_static_protection_active() {
+                            self.hold_strict_egress_failure(err.clone(), now);
+                        }
                         self.mutation_error = Some(err.clone());
                         self.step_and_run(
                             EngineEvent::ConfigPersisted {
@@ -1981,6 +2095,14 @@ impl RealEngineActor {
         now: u64,
     ) {
         let mut receipt = OperationReceipt::new(tx_id, OperationStatus::Unknown);
+        if let Err(err) = self.ensure_strict_egress(false, now) {
+            receipt.status = OperationStatus::Failed;
+            receipt.error = Some(err);
+            self.step_and_run(EngineEvent::FlowANetworkRestored {
+                runtime_epoch, receipt, app_isolation_intact: false,
+            }, now);
+            return;
+        }
         let cut_clear = firewall_com::clear_global_cut(self.driver.firewall());
         let cut_ok = match cut_clear {
             Ok(report) if report.clean() => {
@@ -2101,6 +2223,14 @@ impl RealEngineActor {
 
     fn run_flow_a_app_release(&mut self, tx_id: &str, runtime_epoch: u64, now: u64) {
         let mut receipt = OperationReceipt::new(tx_id, OperationStatus::Unknown);
+        if let Err(err) = self.ensure_strict_egress(false, now) {
+            receipt.status = OperationStatus::Failed;
+            receipt.error = Some(err);
+            self.step_and_run(EngineEvent::FlowAAppReleaseCompleted {
+                runtime_epoch, receipt,
+            }, now);
+            return;
+        }
         let mut all_ok = true;
         // H-02: Release ALL known GUI agent IDs (plus any configured/quarantined IDs) so agents
         // unchecked while tripped never remain permanently quarantined in Windows Firewall.
@@ -2220,13 +2350,29 @@ impl RealEngineActor {
             );
         }
         receipt.remaining = heal.remaining_rules.clone();
+        if !is_stopping {
+            match self.driver.firewall().remove_strict_egress() {
+                Ok(report) if report.clean() => {
+                    receipt.push_item("strict_egress_remove", OperationStatus::Verified,
+                        format!("removed {} persistent rule(s)", report.removed));
+                }
+                Err(PlatformError::Unsupported { .. })
+                    if !self.engine.config.strict_static_protection_active() => {}
+                result => {
+                    let err = format!("严格出口规则移除未核验：{result:?}");
+                    receipt.status = OperationStatus::Failed;
+                    receipt.error = Some(err.clone());
+                    self.mutation_error = Some(err);
+                }
+            }
+        }
 
         if !heal.ok || !heal.verified {
             receipt.error = Some(heal.summary.clone());
             if !is_stopping {
                 self.mutation_error = Some(heal.summary.clone());
             }
-        } else if !is_stopping {
+        } else if !is_stopping && receipt.status.is_verified_or_na() {
             if let Err(err) = disarm::mark_disarmed(&self.data_dir, reason) {
                 receipt.status = OperationStatus::Failed;
                 receipt.error = Some(err.clone());
@@ -2287,14 +2433,19 @@ impl RealEngineActor {
         }
 
         if !self.launch_waiters.is_empty() {
+            let strict_failure = self.ensure_strict_egress(false, now).err();
             let waiters = std::mem::take(&mut self.launch_waiters);
             let mut blocked_reason: Option<String> = None;
             for (agent_id, tx) in waiters {
-                let decision = GuardEngine::evaluate_launch_gate_for_agent(
+                let mut decision = GuardEngine::evaluate_launch_gate_for_agent(
                     &self.engine,
                     agent_id.as_deref(),
                     now,
                 );
+                if let Some(ref error) = strict_failure {
+                    decision.allowed = false;
+                    decision.reason = error.clone();
+                }
                 if !decision.allowed && blocked_reason.is_none() {
                     blocked_reason = Some(decision.reason.clone());
                 }
@@ -2580,6 +2731,13 @@ impl RealEngineActor {
             }
             PipeRequest::CheckLaunchGate { agent_id } => {
                 self.sync_monotonic_pause(now);
+                if let Err(reason) = self.ensure_strict_egress(false, now) {
+                    let snap = self.publish_snapshot(snapshot_store, now);
+                    let _ = reply.send(PipeResponse::LaunchGate {
+                        allowed: false, reason, snapshot: Some(Box::new(snap)),
+                    });
+                    return;
+                }
                 let decision = GuardEngine::evaluate_launch_gate_for_agent(
                     &self.engine,
                     agent_id.as_deref(),
@@ -4542,6 +4700,11 @@ impl CoordinatorActor for RealEngineActor {
                 let _ = self.poll_wake_grace_expiry(now_secs);
                 let accepted_round =
                     cfg_rev == self.engine.cfg_rev && runtime_epoch == self.engine.runtime_epoch;
+                if accepted_round && self.ensure_strict_egress(false, now_secs).is_err() {
+                    let snap = self.publish_snapshot(ctx.snapshot, now_secs);
+                    self.fulfill_round_waiters(&snap, now_secs);
+                    return ActorControl::Continue;
+                }
                 if accepted_round
                     && !self.engine.config.strict_static_protection_active()
                     && purpose != CheckPurpose::Launch
@@ -5619,9 +5782,35 @@ mod tests {
     #[derive(Default)]
     struct InMemoryFirewallEngine {
         rules: Mutex<Vec<FirewallRuleRecord>>,
+        strict: Mutex<Option<(Vec<PathBuf>, u16)>>,
+        strict_apply_fails: AtomicBool,
+        strict_verify_fails: AtomicBool,
+        strict_removes: AtomicUsize,
     }
 
     impl FirewallEngine for InMemoryFirewallEngine {
+        fn apply_strict_egress(&self, programs: &[PathBuf], port: u16) -> PlatformResult<Coverage> {
+            if self.strict_apply_fails.load(Ordering::Acquire) {
+                return Err(PlatformError::unsupported("strict_egress", "injected apply failure"));
+            }
+            *self.strict.lock().unwrap() = Some((programs.to_vec(), port));
+            self.verify_strict_egress(programs, port)
+        }
+
+        fn verify_strict_egress(&self, programs: &[PathBuf], port: u16) -> PlatformResult<Coverage> {
+            let matches = !self.strict_verify_fails.load(Ordering::Acquire)
+                && self.strict.lock().unwrap().as_ref()
+                    == Some(&(programs.to_vec(), port));
+            Ok(Coverage { desired: programs.len(), verified: if matches { programs.len() } else { 0 },
+                added: 0, query_ok: true })
+        }
+
+        fn remove_strict_egress(&self) -> PlatformResult<RemoveReport> {
+            self.strict_removes.fetch_add(1, Ordering::AcqRel);
+            let removed = self.strict.lock().unwrap().take().map_or(0, |(p, _)| p.len());
+            Ok(RemoveReport { removed, remaining: 0, query_ok: true })
+        }
+
         fn engine_name(&self) -> &'static str {
             "in-memory-mock"
         }
@@ -5734,6 +5923,7 @@ mod tests {
 
     struct ControllableDriver {
         fw: Arc<InMemoryFirewallEngine>,
+        app_quarantine: AtomicBool,
         fallback: UnsupportedPlatformDriver,
         ag_proxy: Mutex<AntigravityProxyStatus>,
         sweep_all_calls: AtomicUsize,
@@ -5755,6 +5945,7 @@ mod tests {
         fn new() -> Self {
             Self {
                 fw: Arc::new(InMemoryFirewallEngine::default()),
+                app_quarantine: AtomicBool::new(true),
                 fallback: UnsupportedPlatformDriver::default(),
                 ag_proxy: Mutex::new(AntigravityProxyStatus::default()),
                 sweep_all_calls: AtomicUsize::new(0),
@@ -5777,6 +5968,7 @@ mod tests {
     impl PlatformDriver for ControllableDriver {
         fn capabilities(&self) -> PlatformCapabilities {
             let mut caps = PlatformCapabilities::windows_com_default();
+            caps.app_quarantine = self.app_quarantine.load(Ordering::Acquire);
             caps.toast_notifications = false;
             caps.leak_watch = false;
             caps.env_alignment = false;
@@ -6099,6 +6291,96 @@ mod tests {
         cfg
     }
 
+    fn strict_test_actor(dir: &std::path::Path, driver: Arc<ControllableDriver>) -> RealEngineActor {
+        // Disable the separate native Leak Shield cleanup path in these mock-only tests.
+        driver.app_quarantine.store(false, Ordering::Release);
+        let runner = Arc::new(DelayedProbeRunner {
+            gate_tx: None,
+            release_rx: None,
+            pass: Arc::new(AtomicBool::new(true)),
+            ip_on_pass: "198.51.100.98".into(),
+        });
+        let recovery = Arc::new(MockRecoveryExecutor::new(MockRecoveryState::default()));
+        let (tx, _rx) = mpsc::sync_channel(16);
+        let mut actor = RealEngineActor::bootstrap_with_syncer(
+            dir.to_path_buf(), driver, runner, recovery, tx, noop_shield_syncer(),
+        ).actor;
+        actor.engine.config = make_cfg("US");
+        actor.engine.config.preset = PolicyPreset::StrictStaticIp;
+        actor.engine.config.guarded_agents = vec!["claude".into()];
+        actor.engine.config.kill_cli_on_fail = false;
+        actor.engine.lifecycle = Lifecycle::Armed;
+        actor
+    }
+
+    #[test]
+    fn strict_egress_uses_discovered_programs_and_selected_proxy_port() {
+        let dir = tempfile::tempdir().unwrap();
+        let driver = Arc::new(ControllableDriver::new());
+        let mut actor = strict_test_actor(dir.path(), driver.clone());
+        actor.engine.config.proxy_port = 18791;
+        let programs = driver.discover_agent_exes("claude").unwrap();
+        actor.ensure_strict_egress(true, now_unix_secs()).unwrap();
+        assert_eq!(*driver.fw.strict.lock().unwrap(), Some((programs, 18791)));
+        assert_eq!(driver.fw.strict_removes.load(Ordering::Acquire), 0);
+    }
+
+    #[test]
+    fn strict_egress_install_failure_holds_apps_and_rejects_launch() {
+        let dir = tempfile::tempdir().unwrap();
+        let driver = Arc::new(ControllableDriver::new());
+        let mut actor = strict_test_actor(dir.path(), driver.clone());
+        driver.fw.strict_apply_fails.store(true, Ordering::Release);
+        assert!(actor.ensure_strict_egress(true, now_unix_secs()).is_err());
+        assert_eq!(actor.engine.protection, ProtectionState::Degraded);
+        assert!(!actor.engine.checking);
+        assert!(!GuardEngine::evaluate_launch_gate_for_agent(
+            &actor.engine, Some("claude"), now_unix_secs(),
+        ).allowed);
+        assert!(!driver.fw.enumerate_rules("ClaudeGuard Block").unwrap().is_empty());
+        assert_eq!(driver.fw.strict_removes.load(Ordering::Acquire), 0);
+    }
+
+    #[test]
+    fn strict_egress_readback_failure_preserves_quarantine_during_recovery() {
+        let dir = tempfile::tempdir().unwrap();
+        let driver = Arc::new(ControllableDriver::new());
+        let mut actor = strict_test_actor(dir.path(), driver.clone());
+        let now = now_unix_secs();
+        actor.ensure_strict_egress(true, now).unwrap();
+        let exes = driver.discover_agent_exes("claude").unwrap();
+        firewall_com::quarantine_agent(&*driver.fw, "claude", &exes).unwrap();
+        driver.fw.strict_verify_fails.store(true, Ordering::Release);
+        actor.run_flow_a_app_release("strict-failed-release", actor.engine.runtime_epoch, now);
+        assert!(!driver.fw.enumerate_rules("ClaudeGuard Block").unwrap().is_empty());
+        assert!(driver.fw.strict.lock().unwrap().is_some());
+        assert_ne!(actor.engine.protection, ProtectionState::Monitoring);
+        actor.run_flow_a_network_restore("strict-failed-restore", actor.engine.runtime_epoch,
+            &["claude".into()], now);
+        assert!(!driver.fw.enumerate_rules("ClaudeGuard Block").unwrap().is_empty());
+        assert_eq!(driver.fw.strict_removes.load(Ordering::Acquire), 0);
+    }
+
+    #[test]
+    fn strict_egress_survives_stop_and_is_removed_only_by_explicit_disarm() {
+        let dir = tempfile::tempdir().unwrap();
+        let driver = Arc::new(ControllableDriver::new());
+        let mut actor = strict_test_actor(dir.path(), driver.clone());
+        let now = now_unix_secs();
+        actor.ensure_strict_egress(true, now).unwrap();
+        actor.step_and_run(EngineEvent::BeginStopping, now);
+        assert!(driver.fw.strict.lock().unwrap().is_some());
+        assert_eq!(driver.fw.strict_removes.load(Ordering::Acquire), 0);
+
+        let mut actor = strict_test_actor(dir.path(), driver.clone());
+        actor.step_and_run(EngineEvent::DisarmAndRestoreFlowB {
+            reason: "mock explicit disarm".into(),
+        }, now);
+        assert!(driver.fw.strict.lock().unwrap().is_none());
+        assert_eq!(driver.fw.strict_removes.load(Ordering::Acquire), 1);
+        assert!(disarm::read_disarmed(dir.path()).unwrap().is_some());
+    }
+
     #[test]
     fn strict_bootstrap_holds_apps_before_initial_probe_and_requires_two_rounds() {
         let dir = tempfile::tempdir().unwrap();
@@ -6126,6 +6408,8 @@ mod tests {
         let recovery = Arc::new(PlatformRecoveryExecutor::new(driver.clone()));
         let coord = boot_actor(dir.path(), driver.clone(), runner, recovery);
         entered_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert!(driver.fw.strict.lock().unwrap().is_some(),
+            "persistent strict rules must exist before the first probe");
         let rules = driver.fw.enumerate_rules("ClaudeGuard Block").unwrap();
         for spec in firewall_com::agent_quarantine_specs(
             "claude",
@@ -6160,6 +6444,8 @@ mod tests {
             .enumerate_rules("ClaudeGuard Block")
             .unwrap()
             .is_empty());
+        assert!(driver.fw.strict.lock().unwrap().is_some(),
+            "successful recovery must retain persistent strict rules");
     }
 
     #[test]

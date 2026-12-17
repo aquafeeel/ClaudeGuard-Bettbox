@@ -300,6 +300,24 @@ pub struct LockdownStatus {
 
 /// Pluggable firewall engine abstraction (`ComFirewallEngine` today, `WfpFirewallEngine` next).
 pub trait FirewallEngine: Send + Sync {
+    /// Install persistent per-program direct-egress blocks. Existing blocks survive errors.
+    /// COM cannot enforce a security boundary between local loopback services.
+    fn apply_strict_egress(&self, programs: &[PathBuf], proxy_port: u16) -> PlatformResult<Coverage> {
+        let _ = (programs, proxy_port);
+        Err(PlatformError::unsupported("strict_egress", "backend has no strict egress enforcement"))
+    }
+
+    /// Read back all rule scopes and firewall profiles without modifying them.
+    fn verify_strict_egress(&self, programs: &[PathBuf], proxy_port: u16) -> PlatformResult<Coverage> {
+        let _ = (programs, proxy_port);
+        Err(PlatformError::unsupported("strict_egress", "backend has no strict egress enforcement"))
+    }
+
+    /// Explicitly remove only strict-egress rules. Never invoked during backend destruction.
+    fn remove_strict_egress(&self) -> PlatformResult<RemoveReport> {
+        Err(PlatformError::unsupported("strict_egress", "backend has no strict egress enforcement"))
+    }
+
     /// Backend identifier string.
     fn engine_name(&self) -> &'static str;
 

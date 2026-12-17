@@ -388,22 +388,36 @@ fn run_offline_restore(
     offline_executor: &dyn RecoveryExecutor,
     pipe_note: Option<String>,
 ) -> CliOutput {
+    run_offline_restore_with_env(data_dir, offline_executor, pipe_note, || {
+        cg_platform::leak_shield_win::clear_leak_shield().map_err(|err| err.to_string())?;
+        crate::diagnostics::rollback_env_alignment(data_dir).map(|_| ())
+    })
+}
+
+fn run_offline_restore_with_env(
+    data_dir: &Path,
+    offline_executor: &dyn RecoveryExecutor,
+    pipe_note: Option<String>,
+    restore_env: impl FnOnce() -> Result<(), String>,
+) -> CliOutput {
     let store = JournalStore::new(data_dir);
     let report = journal::heal_offline(&store, offline_executor);
-    let _ = cg_platform::leak_shield_win::clear_leak_shield();
-    let env_rollback_err = crate::diagnostics::rollback_env_alignment(data_dir).err();
+    let strict_cleanup = offline_executor.clear_strict_egress_rules();
+    let strict_cleanup_err = strict_cleanup.as_ref().err().cloned();
+    let env_rollback_err = restore_env().err();
+    let verified = report.verified && strict_cleanup_err.is_none();
 
     let mut disarm_marked = false;
     let mut disarm_error = None;
 
-    if report.ok && report.verified && env_rollback_err.is_none() {
+    if report.ok && verified && env_rollback_err.is_none() {
         match disarm::mark_disarmed(data_dir, "claudeguard-cli --restore (offline)") {
             Ok(()) => disarm_marked = true,
             Err(err) => disarm_error = Some(err),
         }
     }
 
-    let ok = report.ok && report.verified && env_rollback_err.is_none() && disarm_error.is_none();
+    let ok = report.ok && verified && env_rollback_err.is_none() && disarm_error.is_none();
     let elevated = is_cli_elevated();
     let elevation_hint = if !ok && !elevated {
         Some(
@@ -418,6 +432,7 @@ fn run_offline_restore(
     } else {
         let base_err = disarm_error
             .clone()
+            .or_else(|| strict_cleanup_err.clone())
             .or_else(|| env_rollback_err.clone())
             .unwrap_or_else(|| report.summary.clone());
         Some(match &elevation_hint {
@@ -431,10 +446,12 @@ fn run_offline_restore(
         json: Some(serde_json::json!({
             "ok": ok,
             "mode": "offline_wal",
-            "verified": report.verified,
+            "verified": verified,
             "elevated": elevated,
             "elevation_hint": elevation_hint,
             "env_rollback_error": env_rollback_err,
+            "strict_cleanup_error": strict_cleanup_err,
+            "strict_rules_removed": strict_cleanup.ok(),
             "disarm_marked": disarm_marked,
             "disarm_error": disarm_error,
             "pipe_fallback_reason": pipe_note,
@@ -638,6 +655,55 @@ mod tests {
             target.expect_regions = vec!["US".into()];
         }
         cfg
+    }
+
+    #[test]
+    fn offline_restore_verifies_strict_cleanup_before_disarming() {
+        for fail_cleanup in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let executor = MockRecoveryExecutor::new(MockRecoveryState {
+                fail_strict_cleanup: fail_cleanup,
+                strict_egress_rules: vec!["CGStrictEgress-test".into()],
+                ..Default::default()
+            });
+            let output = run_offline_restore_with_env(dir.path(), &executor, None, || Ok(()));
+            assert_eq!(output.exit_code, i32::from(fail_cleanup));
+            let json = output.json.unwrap();
+            assert_eq!(json["ok"], !fail_cleanup);
+            assert_eq!(json["verified"], !fail_cleanup);
+            assert_eq!(json["disarm_marked"], !fail_cleanup);
+            assert_eq!(
+                executor.state.lock().unwrap().strict_egress_rules.is_empty(),
+                !fail_cleanup
+            );
+            assert_eq!(
+                disarm::read_disarmed(dir.path()).unwrap().is_some(),
+                !fail_cleanup
+            );
+            assert_eq!(
+                executor.state.lock().unwrap().calls.iter()
+                    .filter(|call| call.as_str() == "clear_strict_egress_rules").count(),
+                1
+            );
+            if fail_cleanup {
+                assert!(output.stderr.unwrap().contains("strict-egress"));
+                assert!(json["strict_cleanup_error"].is_string());
+            }
+        }
+    }
+
+    #[test]
+    fn ordinary_wal_heal_never_clears_strict_egress() {
+        let dir = tempfile::tempdir().unwrap();
+        let executor = MockRecoveryExecutor::new(MockRecoveryState {
+            strict_egress_rules: vec!["CGStrictEgress-test".into()],
+            ..Default::default()
+        });
+        let report = journal::heal_offline(&JournalStore::new(dir.path()), &executor);
+        assert!(report.ok && report.verified);
+        assert_eq!(executor.state.lock().unwrap().strict_egress_rules.len(), 1);
+        assert!(!executor.state.lock().unwrap().calls.iter()
+            .any(|call| call == "clear_strict_egress_rules"));
     }
 
     #[test]
