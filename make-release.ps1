@@ -47,21 +47,9 @@ if (-not $BridgeOnly) {
     if ($LASTEXITCODE -ne 0) { throw "backend release build failed with exit code $LASTEXITCODE" }
 
     Write-Host "Building GUI release binary (target-gui\release)..."
-    $gpuiCargoHome = "F:\_dl\claudeguard-gpui-probe\cargo-home"
-    $prevCargoHome = $env:CARGO_HOME
-    try {
-        if (Test-Path $gpuiCargoHome) {
-            $env:CARGO_HOME = $gpuiCargoHome
-        }
-        cargo build --release --offline --locked --manifest-path (Join-Path $root "crates\cg-gui\Cargo.toml") --target-dir (Join-Path $root "target-gui")
-        if ($LASTEXITCODE -ne 0) { throw "GUI release build failed with exit code $LASTEXITCODE" }
-    } finally {
-        if ($null -eq $prevCargoHome) {
-            Remove-Item Env:CARGO_HOME -ErrorAction SilentlyContinue
-        } else {
-            $env:CARGO_HOME = $prevCargoHome
-        }
-    }
+    # Respect the caller's Cargo cache and the standard Cargo home.
+    cargo build --release --offline --locked --manifest-path (Join-Path $root "crates\cg-gui\Cargo.toml") --target-dir (Join-Path $root "target-gui")
+    if ($LASTEXITCODE -ne 0) { throw "GUI release build failed with exit code $LASTEXITCODE" }
 
     $stageDir = Join-Path $root "target\release"
     if (-not (Test-Path $stageDir)) { New-Item -ItemType Directory -Path $stageDir | Out-Null }

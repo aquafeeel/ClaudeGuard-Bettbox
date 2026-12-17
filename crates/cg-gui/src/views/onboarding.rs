@@ -109,6 +109,41 @@ pub fn render_onboarding_modal(
         .as_ref()
         .map(|pr| pr.options.clone())
         .unwrap_or_default();
+    let selected_summary = options
+        .iter()
+        .find(|opt| opt.strategy == selected)
+        .map(|opt| match selected {
+            OnboardingStrategy::StrictStaticIp => {
+                format!(
+                    "确认后仅允许出口 IP {}，不会自动切换备用 IP。",
+                    opt.expect_ips.join("、")
+                )
+            }
+            OnboardingStrategy::RecommendRegion => {
+                format!(
+                    "确认后允许 {} 国家范围内的出口 IP，包含同国家的其他节点。",
+                    opt.expect_regions.join("、")
+                )
+            }
+            OnboardingStrategy::CustomCidrOrRegions => {
+                "确认后按下方填写的 IP、网段和国家白名单检查出口。".into()
+            }
+        })
+        .unwrap_or_else(|| "请先探测出口，或手动填写白名单。".into());
+    let selected_summary = if mask {
+        crate::protocol::mask_ips_in_text(&selected_summary)
+    } else {
+        selected_summary
+    };
+    let global_cut = ctrl_r
+        .snapshot
+        .as_ref()
+        .is_some_and(|s| s.config.cut_mode != crate::protocol::CutMode::Off);
+    let interruption_notice = if global_cut {
+        "当前保留了全局断网设置，故障处理可能影响其他软件。请在高级设置中核对断网范围。"
+    } else {
+        "保护仅针对受管软件。出口不符合规则或代理中断时，会按故障设置停止它们联网，可能关闭受管进程。其他软件不受这条规则影响。"
+    };
 
     let radio_cards = options.into_iter().map(|opt| {
         let strat = opt.strategy;
@@ -256,7 +291,7 @@ pub fn render_onboarding_modal(
                                     div()
                                         .text_size(px(12.))
                                         .text_color(rgb(p.text_muted))
-                                        .child("已自动识别本地代理、受管 AI 客户端与当前出口，确认策略后一键布防"),
+                                        .child("先打开代理，核对供应商提供的固定出口 IP，再手动确认保护规则"),
                                 ),
                         )
                         .when(is_demo, |d| {
@@ -301,6 +336,13 @@ pub fn render_onboarding_modal(
                             .child(standby),
                     )
                 })
+                .child(
+                    div()
+                        .text_size(px(12.))
+                        .line_height(px(17.))
+                        .text_color(rgb(p.text_secondary))
+                        .child("当前出口来自探测结果，无法据此确认它是住宅 IP，也无法保证供应商不会更换 IP。请核对供应商后台的固定 IP，确认一致后再继续。"),
+                )
                 .child(div().flex().flex_col().gap(px(8.)).children(radio_cards))
                 .when(selected == OnboardingStrategy::CustomCidrOrRegions, |card| {
                     card.child(
@@ -311,6 +353,21 @@ pub fn render_onboarding_modal(
                             .child(labeled_field("允许 IP / CIDR", cidr_in, p)),
                     )
                 })
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(5.))
+                        .p(px(11.))
+                        .rounded(px(10.))
+                        .bg(rgb(p.inset_bg))
+                        .text_size(px(12.))
+                        .line_height(px(17.))
+                        .text_color(rgb(p.text_secondary))
+                        .child(selected_summary)
+                        .child(interruption_notice)
+                        .child("确认后执行服务端检查。已有暂停、仅监测和撤防设置会保留，保存后请按首页提示开启保护。"),
+                )
                 .when_some(onboarding_error, |card, err| {
                     card.child(
                         div()
@@ -346,7 +403,7 @@ pub fn render_onboarding_modal(
                                 .child(
                                     action_button(
                                         "onb-skip",
-                                        "暂不布防 · 仅只读",
+                                        "暂不启用保护",
                                         ButtonKind::Ghost,
                                         !submitting,
                                         p,
@@ -462,9 +519,9 @@ pub fn render_onboarding_modal(
                             } else if loading {
                                 "探测中…"
                             } else if submitting {
-                                "正在布防…"
+                                "正在保存规则…"
                             } else {
-                                "保存并布防"
+                                "确认并保存规则"
                             };
                             action_button(
                                 "onb-complete",

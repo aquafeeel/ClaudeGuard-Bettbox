@@ -39,7 +39,11 @@ pub fn recommend(
         p.city = Some(place.city.to_string());
     }
 
-    let ip = enriched_probe.as_ref().and_then(|p| p.ip.clone());
+    let probe_ready = enriched_probe.as_ref().is_some_and(|p| p.reachable);
+    let ip = enriched_probe
+        .as_ref()
+        .and_then(|p| p.ip.as_deref())
+        .and_then(normalize_ip);
     let country = enriched_probe.as_ref().and_then(|p| p.country.clone());
     let city = enriched_probe.as_ref().and_then(|p| p.city.clone());
     let is_cn_exit = country
@@ -80,6 +84,26 @@ pub fn recommend(
     let mut recommended_strategy = None;
 
     if access_ready
+        && probe_ready
+        && !is_cn_exit
+        && let Some(ref addr) = ip
+    {
+        recommended_strategy = Some(OnboardingStrategy::StrictStaticIp);
+        options.push(OnboardingOption {
+            strategy: OnboardingStrategy::StrictStaticIp,
+            recommended: true,
+            title: "仅允许这一个出口 IP".into(),
+            subtitle: format!(
+                "只放行 {addr}，即使换到同一国家的其他 IP 也会拦截。请先核对它与供应商提供的固定 IP 一致。探测无法验证住宅属性。"
+            ),
+            preset: PolicyPreset::StrictStaticIp,
+            expect_ips: vec![addr.clone()],
+            expect_regions: Vec::new(),
+        });
+    }
+
+    if access_ready
+        && probe_ready
         && !is_cn_exit
         && let Some(ref code) = country
     {
@@ -88,34 +112,20 @@ pub fn recommend(
             (None, Some(addr)) => format!("{code}（{addr}）"),
             _ => code.clone(),
         };
-        recommended_strategy = Some(OnboardingStrategy::RecommendRegion);
+        let is_rec = recommended_strategy.is_none();
+        if is_rec {
+            recommended_strategy = Some(OnboardingStrategy::RecommendRegion);
+        }
         options.push(OnboardingOption {
             strategy: OnboardingStrategy::RecommendRegion,
-            recommended: true,
-            title: "推荐：允许当前国家节点".into(),
-            subtitle: format!("出口 {place_desc}，允许 {code} 地区代理节点切换"),
+            recommended: is_rec,
+            title: "高级选项 · 允许整个国家的出口".into(),
+            subtitle: format!(
+                "出口 {place_desc}。选择后会允许 {code} 的其他 IP，适合需要换节点的用户，无法限定为供应商的单一 IP。"
+            ),
             preset: PolicyPreset::StandardRegion,
             expect_ips: Vec::new(),
             expect_regions: vec![code.clone()],
-        });
-    }
-
-    if access_ready
-        && !is_cn_exit
-        && let Some(ref addr) = ip
-    {
-        let is_rec = recommended_strategy.is_none();
-        if is_rec {
-            recommended_strategy = Some(OnboardingStrategy::StrictStaticIp);
-        }
-        options.push(OnboardingOption {
-            strategy: OnboardingStrategy::StrictStaticIp,
-            recommended: is_rec,
-            title: "严格：仅锁定当前静态 IP".into(),
-            subtitle: format!("仅放行精确出口 IP {addr}，节点 IP 一旦变化即拦截"),
-            preset: PolicyPreset::StrictStaticIp,
-            expect_ips: vec![addr.clone()],
-            expect_regions: Vec::new(),
         });
     }
 
@@ -145,7 +155,7 @@ pub fn recommend(
     options.push(OnboardingOption {
         strategy: OnboardingStrategy::CustomCidrOrRegions,
         recommended: false,
-        title: "自定义多国或 CIDR".into(),
+        title: "高级选项 · 自定义 IP、网段或国家".into(),
         subtitle: "手动配置多国地区代码、精确 IP 或 IPv4/IPv6 CIDR 子网（如 198.51.100.0/24）"
             .into(),
         preset: PolicyPreset::StandardRegion,
@@ -270,6 +280,10 @@ pub fn apply_choice(
     }
 
     cfg.preset = preset;
+    if preset == PolicyPreset::StrictStaticIp {
+        // A single approved egress must never silently switch to a backup node.
+        cfg.bettbox_auto_failover = false;
+    }
     for target in &mut cfg.targets {
         if matches!(target.id.as_str(), "local" | "claude" | "codex") {
             target.expect_ips = expect_ips.clone();
@@ -303,7 +317,7 @@ mod tests {
     }
 
     #[test]
-    fn recommends_region_and_applies_choice() {
+    fn recommends_exact_ip_before_region_and_applies_both_choices() {
         let access = AccessEvidence {
             level: AccessLevel::SystemProxy,
             proxy_addr: Some("127.0.0.1:7897".into()),
@@ -319,8 +333,11 @@ mod tests {
         );
         assert_eq!(
             rec.recommended_strategy,
-            Some(OnboardingStrategy::RecommendRegion)
+            Some(OnboardingStrategy::StrictStaticIp)
         );
+        assert_eq!(rec.options[0].strategy, OnboardingStrategy::StrictStaticIp);
+        assert!(rec.options[0].recommended);
+        assert!(!rec.options[1].recommended);
         assert!(rec.standby_notice.is_none());
         assert_eq!(
             rec.probe.as_ref().and_then(|p| p.city.as_deref()),
@@ -342,6 +359,34 @@ mod tests {
         assert_eq!(
             strict.target("claude").unwrap().expect_ips,
             vec!["198.51.100.98"]
+        );
+        assert!(strict.target("claude").unwrap().expect_regions.is_empty());
+        assert!(!strict.bettbox_auto_failover);
+    }
+
+    #[test]
+    fn unreachable_or_invalid_ip_is_never_recommended_as_exact_ip() {
+        let access = AccessEvidence {
+            level: AccessLevel::SystemProxy,
+            ..AccessEvidence::default()
+        };
+        let mut failed = sample_probe();
+        failed.reachable = false;
+        let rec = recommend(&access, Some(&failed), None, vec![]);
+        assert!(rec.recommended_strategy.is_none());
+        assert!(rec.options.iter().all(|o| !o.recommended));
+
+        let mut invalid = sample_probe();
+        invalid.ip = Some("198.51.100.0/24".into());
+        let rec = recommend(&access, Some(&invalid), None, vec![]);
+        assert_eq!(
+            rec.recommended_strategy,
+            Some(OnboardingStrategy::RecommendRegion)
+        );
+        assert!(
+            rec.options
+                .iter()
+                .all(|o| o.strategy != OnboardingStrategy::StrictStaticIp)
         );
     }
 

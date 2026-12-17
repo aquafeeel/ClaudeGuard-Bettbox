@@ -1,8 +1,8 @@
 //! Mode B — Frost Ceramic v2 `守护总览` view.
 //!
 //! Layout:
-//! - Upper row (47% / 53%): Hero Status Card (with 3-cell live telemetry strip) + 2×2 `安全启动台`
-//! - Lower 3-column balanced row (33.5% / 35.5% / 31%): `受管进程治理` | Read-Only `出口实况探测` | `四维防漏` + 24h tape
+//! - Upper row (47% / 53%): Hero Status Card (with 3-cell live telemetry strip) + 2×2 `客户端启动`
+//! - Lower 3-column balanced row (33.5% / 35.5% / 31%): `受管进程治理` | Read-Only `出口实况探测` | `保护设置` + 24h tape
 
 use crate::app::{ActionScope, AppController, ConsoleWindowView, EnvSubTab};
 use crate::assets::{agent_icon_key, brand_icon_scaled, ui_icon};
@@ -13,7 +13,7 @@ use crate::theme::{BadgeTone, HeroTone, ThemePalette};
 use crate::views::shared::{brand_family_rank, canonical_agent_label};
 use crate::widgets::controls::{
     ButtonKind, action_button, bento_card_bloom, icon_action_button, inset_box, mono_tabular,
-    pulse_status_dot, spinning_action_button, spinning_ui_icon, status_dot, toggle_switch,
+    pulse_status_dot, spinning_action_button, spinning_ui_icon, status_dot,
 };
 use gpui::{
     BoxShadow, Context, Div, Entity, FontWeight, MouseButton, div, prelude::*, px, relative, rgb,
@@ -22,12 +22,12 @@ use gpui::{
 
 fn cleanup_toast_for_agent(agent_id: &str) -> &'static str {
     match agent_id {
-        "claude" => "已清理 Claude 桌面端及孤儿进程",
-        "claude-code" => "已清理 Claude Code 及孤儿进程",
-        "chatgpt" => "已清理 ChatGPT / Codex 及孤儿进程",
-        "codex" => "已清理 Codex CLI 及孤儿进程",
-        "antigravity" => "已清理 Antigravity 及孤儿进程",
-        _ => "已清理受管 AI 客户端进程",
+        "claude" => "已结束 Claude 桌面端及孤儿进程",
+        "claude-code" => "已结束 Claude Code 及孤儿进程",
+        "chatgpt" => "已结束 ChatGPT / Codex 及孤儿进程",
+        "codex" => "已结束 Codex CLI 及孤儿进程",
+        "antigravity" => "已结束 Antigravity 及孤儿进程",
+        _ => "已结束受管 AI 客户端进程",
     }
 }
 
@@ -76,51 +76,18 @@ pub fn render_overview(
     let connected = proj.connected;
     let can_act = connected && !busy;
 
-    let (
-        proxy_port,
-        interval_secs,
-        require_ag_proxy,
-        quic_on,
-        dns_on,
-        ipv6_on,
-        lifecycle,
-        really_tripped,
-        ag_installed,
-        ag_ready,
-        active_rules,
-        direct_total,
-    ) = if let Some(s) = snap.as_deref() {
-        (
-            s.config.proxy_port,
-            s.config.interval_secs,
-            s.config.require_antigravity_proxy,
-            ctrl_r.effective_toggle("sh-quic", s.config.leak_shield_quic),
-            ctrl_r.effective_toggle("sh-dns", s.config.leak_shield_dns_doh),
-            ctrl_r.effective_toggle("sh-ipv6", s.config.leak_shield_ipv6),
-            s.lifecycle,
-            s.is_tripped(),
-            s.antigravity_proxy.installed,
-            s.antigravity_proxy.is_ready_for_launch(),
-            s.leak_shield.active_rules,
-            s.leak.direct_total,
-        )
-    } else {
-        (
-            7890,
-            15,
-            true,
-            true,
-            false,
-            false,
-            Lifecycle::Unconfigured,
-            false,
-            false,
-            false,
-            0,
-            0,
-        )
-    };
-    let ag_degraded = require_ag_proxy && ag_installed && !ag_ready;
+    let (proxy_port, interval_secs, require_ag_proxy, lifecycle, really_tripped) =
+        if let Some(s) = snap.as_deref() {
+            (
+                s.config.proxy_port,
+                s.config.interval_secs,
+                s.config.require_antigravity_proxy,
+                s.lifecycle,
+                s.is_tripped(),
+            )
+        } else {
+            (7890, 15, true, Lifecycle::Unconfigured, false)
+        };
     let monitor_only = snap.as_deref().is_some_and(|s| s.config.monitor_only);
     let ip_unchanged_hold = !really_tripped
         && !monitor_only
@@ -171,8 +138,6 @@ pub fn render_overview(
     // Upper Row Left: Hero Status Card (47%, filled middle telemetry strip)
     // -------------------------------------------------------------------------
     let hero_surf = p.hero(proj.hero.tone);
-    let total_targets =
-        (proj.hero.pass_count + proj.hero.fail_count + proj.hero.unverified_count).max(1);
     let status_dot_color = match proj.hero.tone {
         HeroTone::Healthy => p.badge_pass.dot,
         HeroTone::Tripped => p.badge_fail.dot,
@@ -183,95 +148,14 @@ pub fn render_overview(
         HeroTone::Tripped => p.badge_fail.text,
         HeroTone::DisarmedOrPaused => hero_surf.subtitle,
     };
-    let status_kicker = match proj.hero.tone {
-        HeroTone::Healthy if monitor_only => format!(
-            "仅监测模式 · {}/{} 出口合规",
-            proj.hero.pass_count, total_targets
-        ),
-        HeroTone::Healthy => format!(
-            "守护正常 · {}/{} 出口合规",
-            proj.hero.pass_count, total_targets
-        ),
-        HeroTone::Tripped if really_tripped => {
-            format!("已触发熔断 · {} 项越界", proj.hero.fail_count.max(1))
-        }
-        HeroTone::Tripped if monitor_only => {
-            format!(
-                "仅监测预警 · {} 项异常（不熔断）",
-                proj.hero.fail_count.max(1)
-            )
-        }
-        HeroTone::Tripped => format!("出口预警 · {} 项异常", proj.hero.fail_count.max(1)),
-        HeroTone::DisarmedOrPaused => {
-            if !connected {
-                "未连接 · 安全闭锁".into()
-            } else if lifecycle == Lifecycle::Unconfigured {
-                "待首启配置".into()
-            } else if lifecycle == Lifecycle::Disarmed {
-                "已撤防".into()
-            } else if proj.hero.is_paused {
-                "守护已暂停".into()
-            } else if ip_unchanged_hold {
-                "出口波动 · IP 未变暂不熔断".into()
-            } else if monitor_only && proj.hero.fail_count > 0 {
-                format!(
-                    "仅监测预警 · {} 项异常（不熔断）",
-                    proj.hero.fail_count.max(1)
-                )
-            } else {
-                proj.hero.pill_label.clone()
-            }
-        }
-    };
-    let hero_title = if !connected {
-        "守护服务未连接"
-    } else if lifecycle == Lifecycle::Unconfigured {
-        "等待完成首启配置"
-    } else if lifecycle == Lifecycle::Disarmed {
-        "保护已撤防放行"
-    } else if really_tripped {
-        "已隔离受管 AI 客户端"
-    } else if ip_unchanged_hold {
-        "出口波动（IP 未变）"
-    } else if pre_trip_fail && monitor_only {
-        "出口异常（仅监测）"
-    } else if pre_trip_fail {
-        "检测到出口不合规"
-    } else if proj.hero.is_paused {
-        "已暂停自动拦截"
-    } else if proj.hero.tone == HeroTone::Healthy {
-        "出口纯净合规"
-    } else {
-        "正在核验出口与防线"
-    };
-
-    let tripped_lines: Option<(String, String)> = proj.tripped_card.as_ref().map(|diag| {
-        (
-            format!("期望：{}", diag.expected_summary),
-            format!("实测：{}", diag.observed_summary),
-        )
-    });
+    let status_kicker = proj.hero.pill_label.clone();
+    let hero_title = proj.hero.title.clone();
 
     let primary_target = proj
         .target_cards
         .iter()
         .find(|t| t.id == "claude")
         .or_else(|| proj.target_cards.first());
-
-    let hero_ip_copy = primary_target.map(|t| t.ip_display.clone());
-    let hero_subtitle = if proj.hero.is_paused {
-        format!(
-            "仅只读探测，不触发新增隔离（{}）",
-            proj.hero
-                .paused_remaining_text
-                .as_deref()
-                .unwrap_or("即将自动恢复")
-        )
-    } else if let Some(primary) = primary_target {
-        format!("{} · {}", primary.location_display, primary.ip_display)
-    } else {
-        proj.hero.subtitle.clone()
-    };
 
     let metric_region = primary_target
         .map(|t| format!("{} · {}", t.cc_badge, t.latency_label))
@@ -289,7 +173,6 @@ pub fn render_overview(
     } else {
         proj.hero.access_badge.clone()
     };
-    let hover_tile = p.sidebar_hover_bg;
 
     let hero_actions = if !connected {
         let ctrl_start = ctrl.clone();
@@ -380,7 +263,7 @@ pub fn render_overview(
             icon_action_button(
                 "ov-rearm",
                 "icons/ui/shield.svg",
-                "重新布防",
+                "开启保护",
                 ButtonKind::Primary,
                 can_act,
                 p,
@@ -424,7 +307,7 @@ pub fn render_overview(
                             ctrl_a.update(cx, |c, cx| {
                                 c.send_request(
                                     PipeRequest::RecoverSafeFlowA,
-                                    Some("复查通过，已安全解封"),
+                                    Some("复查通过，已解除隔离"),
                                     cx,
                                 );
                             });
@@ -518,55 +401,22 @@ pub fn render_overview(
             )
     };
 
-    let ctrl_copy_hero_ip = ctrl.clone();
-    let hero_subtitle_el = if let Some((exp_line, obs_line)) = tripped_lines {
-        div()
-            .flex()
-            .flex_col()
-            .gap(px(2.5))
-            .child(
-                mono_tabular(exp_line)
-                    .text_size(px(11.))
-                    .line_height(px(15.))
-                    .text_color(rgb(hero_surf.subtitle)),
-            )
-            .child(
-                mono_tabular(obs_line)
-                    .text_size(px(11.5))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .line_height(px(15.5))
-                    .text_color(rgb(p.badge_fail.text)),
-            )
-            .into_any_element()
-    } else if let Some(ip_to_copy) =
-        hero_ip_copy.filter(|ip| ip.chars().any(|c| c.is_ascii_digit()) && !ip.contains('*'))
-    {
-        div()
-            .id("ov-hero-copy-ip")
-            .cursor_pointer()
-            .rounded(px(6.))
-            .hover(move |s| s.bg(rgb(hover_tile)))
-            .child(
-                mono_tabular(hero_subtitle)
-                    .truncate()
-                    .text_size(px(11.5))
-                    .text_color(rgb(hero_surf.subtitle)),
-            )
-            .on_mouse_up(
-                MouseButton::Left,
-                cx.listener(move |_, _, _, cx| {
-                    let ip = ip_to_copy.clone();
-                    ctrl_copy_hero_ip.update(cx, |c, cx| c.copy_to_clipboard(ip, "出口 IP", cx));
-                }),
-            )
-            .into_any_element()
-    } else {
-        mono_tabular(hero_subtitle)
-            .truncate()
-            .text_size(px(11.5))
-            .text_color(rgb(hero_surf.subtitle))
-            .into_any_element()
-    };
+    // Keep the protection explanation visible even when a probe has a valid IP.
+    let hero_subtitle_el = div()
+        .flex()
+        .flex_col()
+        .gap(px(2.5))
+        .text_size(px(11.5))
+        .line_height(px(16.))
+        .text_color(rgb(hero_surf.subtitle))
+        .child(proj.hero.subtitle.clone())
+        .when_some(proj.tripped_card.as_ref(), |el, diag| {
+            el.child(mono_tabular(format!("期望 {}", diag.expected_summary)))
+                .child(
+                    mono_tabular(format!("实测 {}", diag.observed_summary))
+                        .text_color(rgb(p.badge_fail.text)),
+                )
+        });
 
     let hero_telemetry_strip = div()
         .flex()
@@ -630,7 +480,7 @@ pub fn render_overview(
                     div()
                         .text_size(px(10.))
                         .text_color(rgb(p.text_muted))
-                        .child("24h 合规"),
+                        .child("24h 历史探测通过率"),
                 )
                 .child(
                     mono_tabular(compliance_pct.clone())
@@ -1027,7 +877,7 @@ pub fn render_overview(
                                 .text_size(px(13.))
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(rgb(p.text_primary))
-                                .child("安全启动台"),
+                                .child("客户端启动"),
                         ),
                 )
                 .child(
@@ -1136,7 +986,7 @@ pub fn render_overview(
                         .child(
                             action_button(
                                 gpui::ElementId::Name(format!("ov-kill-{}", a.id).into()),
-                                "清理",
+                                "结束进程",
                                 ButtonKind::Ghost,
                                 can_kill,
                                 p,
@@ -1193,9 +1043,9 @@ pub fn render_overview(
                             action_button(
                                 "ov-kill-all",
                                 if kill_all_armed {
-                                    "确认全清？"
+                                    "确认结束全部？"
                                 } else {
-                                    "一键全清"
+                                    "结束全部"
                                 },
                                 if kill_all_armed {
                                     ButtonKind::DangerSoft
@@ -1219,7 +1069,7 @@ pub fn render_overview(
                                                         agent_id: None,
                                                         include_cli: true,
                                                     },
-                                                    Some("已清理全部受管 AI 客户端进程"),
+                                                    Some("已结束全部受管 AI 客户端进程"),
                                                     cx,
                                                 );
                                             }
@@ -1270,7 +1120,7 @@ pub fn render_overview(
                                 .text_size(px(10.5))
                                 .font_weight(FontWeight::MEDIUM)
                                 .text_color(rgb(p.text_secondary))
-                                .child("清理孤儿"),
+                                .child("结束孤儿进程"),
                         )
                         .on_mouse_up(
                             MouseButton::Left,
@@ -1278,7 +1128,7 @@ pub fn render_overview(
                                 ctrl_sweep.update(cx, |c, cx| {
                                     c.send_request(
                                         PipeRequest::SweepOrphans,
-                                        Some("已清理全部孤儿进程"),
+                                        Some("已结束全部孤儿进程"),
                                         cx,
                                     );
                                 });
@@ -1586,26 +1436,12 @@ pub fn render_overview(
         .child(col_egress);
 
     // -------------------------------------------------------------------------
-    // Lower Row Col 3: 4-Vector Leak Shield + Antigravity Status + 24h Mini Tape (31%)
+    // Lower Row Col 3: setup shortcuts and historical probe results.
     // -------------------------------------------------------------------------
-    let ctrl_to_env = ctrl.clone();
-    let ctrl_to_shield = ctrl.clone();
-    let ctrl_to_ag = ctrl.clone();
+    let ctrl_setup = ctrl.clone();
+    let ctrl_notify = ctrl.clone();
+    let ctrl_advanced = ctrl.clone();
     let ctrl_to_audit = ctrl.clone();
-    let ctrl_q = ctrl.clone();
-    let ctrl_d = ctrl.clone();
-    let ctrl_v = ctrl.clone();
-
-    let (ag_dot, ag_label_color, ag_label) = if ag_degraded {
-        (p.badge_fail.dot, p.badge_fail.text, "异常 · 修复")
-    } else if ag_installed && ag_ready {
-        (p.badge_pass.dot, p.text_secondary, "正常")
-    } else if ag_installed && !require_ag_proxy {
-        (p.text_muted, p.text_muted, "自定义代理")
-    } else {
-        (p.text_muted, p.text_muted, "未安装")
-    };
-
     let shield_pose = choreo.tile(1, 2);
     let col_shield = bento_card_bloom(p, 15.0, 14.0, shield_pose)
         .flex_1()
@@ -1619,235 +1455,44 @@ pub fn render_overview(
                 .gap(px(10.))
                 .child(
                     div()
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .child(
-                            div()
-                                .text_size(px(13.))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(rgb(p.text_primary))
-                                .child("四维防漏"),
-                        )
-                        .child(
-                            div()
-                                .id("ov-to-env")
-                                .cursor_pointer()
-                                .text_size(px(11.))
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(rgb(p.link_text))
-                                .hover(move |s| s.text_color(rgb(p.link_hover_text)))
-                                .child("详情 →")
-                                .on_mouse_up(
-                                    MouseButton::Left,
-                                    cx.listener(move |_, _, _, cx| {
-                                        ctrl_to_env.update(cx, |c, cx| {
-                                            c.env_tab = EnvSubTab::Shield;
-                                            c.set_nav(NavSection::Environment, cx);
-                                        });
-                                    }),
-                                ),
-                        ),
+                        .text_size(px(13.))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(rgb(p.text_primary))
+                        .child("保护设置"),
                 )
                 .child(
                     div()
-                        .flex()
-                        .flex_col()
-                        .gap(px(10.))
-                        .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .justify_between()
-                                .child(
-                                    div()
-                                        .text_size(px(12.))
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .text_color(rgb(p.text_secondary))
-                                        .child("阻断 QUIC"),
-                                )
-                                .child(toggle_switch("ov-sh-quic", quic_on, can_act, p).when(
-                                    can_act,
-                                    |sw| {
-                                        sw.on_mouse_up(
-                                            MouseButton::Left,
-                                            cx.listener(move |_, _, _, cx| {
-                                                let next = !quic_on;
-                                                ctrl_q.update(cx, |c, cx| {
-                                                    c.save_toggle_patch(
-                                                        "sh-quic",
-                                                        next,
-                                                        move |x| x.leak_shield_quic = next,
-                                                        "QUIC 防漏规则已同步",
-                                                        cx,
-                                                    );
-                                                });
-                                            }),
-                                        )
-                                    },
-                                )),
-                        )
-                        .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .justify_between()
-                                .child(
-                                    div()
-                                        .text_size(px(12.))
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .text_color(rgb(p.text_secondary))
-                                        .child("阻断 DNS / DoH"),
-                                )
-                                .child(toggle_switch("ov-sh-dns", dns_on, can_act, p).when(
-                                    can_act,
-                                    |sw| {
-                                        sw.on_mouse_up(
-                                            MouseButton::Left,
-                                            cx.listener(move |_, _, _, cx| {
-                                                let next = !dns_on;
-                                                ctrl_d.update(cx, |c, cx| {
-                                                    c.save_toggle_patch(
-                                                        "sh-dns",
-                                                        next,
-                                                        move |x| x.leak_shield_dns_doh = next,
-                                                        "DNS / DoH 防漏规则已同步",
-                                                        cx,
-                                                    );
-                                                });
-                                            }),
-                                        )
-                                    },
-                                )),
-                        )
-                        .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .justify_between()
-                                .child(
-                                    div()
-                                        .text_size(px(12.))
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .text_color(rgb(p.text_secondary))
-                                        .child("阻断 IPv6"),
-                                )
-                                .child(toggle_switch("ov-sh-ipv6", ipv6_on, can_act, p).when(
-                                    can_act,
-                                    |sw| {
-                                        sw.on_mouse_up(
-                                            MouseButton::Left,
-                                            cx.listener(move |_, _, _, cx| {
-                                                let next = !ipv6_on;
-                                                ctrl_v.update(cx, |c, cx| {
-                                                    c.save_toggle_patch(
-                                                        "sh-ipv6",
-                                                        next,
-                                                        move |x| x.leak_shield_ipv6 = next,
-                                                        "IPv6 防漏规则已同步",
-                                                        cx,
-                                                    );
-                                                });
-                                            }),
-                                        )
-                                    },
-                                )),
-                        ),
+                        .text_size(px(11.))
+                        .line_height(px(16.))
+                        .text_color(rgb(p.text_secondary))
+                        .child("先设置固定出口 IP，再检查保护状态。IP 异常时可结束客户端进程并发送通知。"),
                 )
                 .child(
-                    inset_box(p)
-                        .id("ov-ag-inject-shortcut")
-                        .cursor_pointer()
-                        .flex_row()
-                        .items_center()
-                        .justify_between()
-                        .px(px(9.))
-                        .py(px(7.))
-                        .hover(move |s| s.bg(rgb(hover_tile)))
-                        .child(
-                            div()
-                                .text_size(px(11.))
-                                .text_color(rgb(p.text_secondary))
-                                .child("反重力注入"),
-                        )
-                        .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap(px(5.))
-                                .child(status_dot(ag_dot, 5.5))
-                                .child(
-                                    div()
-                                        .text_size(px(11.))
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(rgb(ag_label_color))
-                                        .child(ag_label),
-                                ),
-                        )
-                        .on_mouse_up(
-                            MouseButton::Left,
-                            cx.listener(move |_, _, _, cx| {
-                                ctrl_to_ag.update(cx, |c, cx| {
-                                    c.env_tab = EnvSubTab::Antigravity;
-                                    c.set_nav(NavSection::Environment, cx);
-                                });
-                            }),
-                        ),
+                    action_button("ov-fixed-ip", "设置固定 IP", ButtonKind::Primary, true, p)
+                        .on_mouse_up(MouseButton::Left, cx.listener(move |_, _, _, cx| {
+                            ctrl_setup.update(cx, |c, cx| c.open_onboarding_modal(cx));
+                        })),
                 )
                 .child(
-                    inset_box(p)
-                        .id("ov-shield-radar-shortcut")
-                        .cursor_pointer()
-                        .flex_row()
-                        .items_center()
-                        .justify_between()
-                        .px(px(9.))
-                        .py(px(7.))
-                        .hover(move |s| s.bg(rgb(hover_tile)))
-                        .child(
-                            mono_tabular(format!("护盾 {active_rules} 条"))
-                                .text_size(px(10.5))
-                                .text_color(rgb(p.text_secondary)),
-                        )
-                        .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap(px(5.))
-                                .child(status_dot(
-                                    if direct_total > 0 {
-                                        p.badge_fail.dot
-                                    } else {
-                                        p.badge_pass.dot
-                                    },
-                                    5.5,
-                                ))
-                                .child(
-                                    mono_tabular(if direct_total > 0 {
-                                        format!("{direct_total} 条直连")
-                                    } else {
-                                        "无直连".into()
-                                    })
-                                    .text_size(px(10.5))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(rgb(
-                                        if direct_total > 0 {
-                                            p.badge_fail.text
-                                        } else {
-                                            p.text_secondary
-                                        },
-                                    )),
-                                ),
-                        )
-                        .on_mouse_up(
-                            MouseButton::Left,
-                            cx.listener(move |_, _, _, cx| {
-                                ctrl_to_shield.update(cx, |c, cx| {
-                                    c.env_tab = EnvSubTab::Shield;
-                                    c.set_nav(NavSection::Environment, cx);
-                                });
-                            }),
-                        ),
+                    action_button("ov-notify-setup", "通知设置", ButtonKind::Secondary, true, p)
+                        .on_mouse_up(MouseButton::Left, cx.listener(move |_, _, _, cx| {
+                            ctrl_notify.update(cx, |c, cx| c.set_nav(NavSection::Notify, cx));
+                        })),
+                )
+                .child(
+                    action_button("ov-advanced", "高级防护 →", ButtonKind::Ghost, true, p)
+                        .on_mouse_up(MouseButton::Left, cx.listener(move |_, _, _, cx| {
+                            ctrl_advanced.update(cx, |c, cx| {
+                                c.env_tab = EnvSubTab::Shield;
+                                c.set_nav(NavSection::Environment, cx);
+                            });
+                        })),
+                )
+                .child(
+                    div()
+                        .text_size(px(10.5))
+                        .text_color(rgb(p.text_muted))
+                        .child("QUIC、DNS 和 IPv6 等选项在高级防护中调整。"),
                 ),
         )
         .child(
@@ -1869,19 +1514,13 @@ pub fn render_overview(
                             div()
                                 .text_size(px(11.))
                                 .text_color(rgb(p.text_muted))
-                                .child("24h 轨迹"),
+                                .child("24h 历史探测通过率"),
                         )
                         .child(
                             mono_tabular(compliance_pct)
                                 .text_size(px(11.))
                                 .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(rgb(if really_tripped {
-                                    p.badge_fail.text
-                                } else if non_empty == 0 {
-                                    p.text_muted
-                                } else {
-                                    p.text_primary
-                                })),
+                                .text_color(rgb(p.text_secondary)),
                         ),
                 )
                 .child(
@@ -1890,6 +1529,12 @@ pub fn render_overview(
                         .items_center()
                         .gap(px(1.5))
                         .children(mini_bars_vec),
+                )
+                .child(
+                    div()
+                        .text_size(px(10.))
+                        .text_color(rgb(p.text_muted))
+                        .child("历史记录仅供参考，当前保护状态以上方为准。"),
                 )
                 .on_mouse_up(
                     MouseButton::Left,

@@ -39,11 +39,11 @@ impl NavSection {
 
     pub fn label(self) -> &'static str {
         match self {
-            Self::Overview => "守护总览磁贴",
-            Self::Targets => "目标与白名单",
-            Self::Breaker => "熔断与防火墙",
-            Self::Environment => "环境与防泄露",
-            Self::Audit => "时间线与审计",
+            Self::Overview => "保护状态",
+            Self::Targets => "软件与出口规则",
+            Self::Breaker => "断网保护",
+            Self::Environment => "高级防护",
+            Self::Audit => "运行记录",
             Self::Updates => "客户端更新",
             Self::Notify => "通知与飞书",
         }
@@ -52,10 +52,10 @@ impl NavSection {
     pub fn short_tag(self) -> &'static str {
         match self {
             Self::Overview => "总览",
-            Self::Targets => "白名单",
-            Self::Breaker => "熔断",
-            Self::Environment => "环境",
-            Self::Audit => "审计",
+            Self::Targets => "规则",
+            Self::Breaker => "断网保护",
+            Self::Environment => "高级",
+            Self::Audit => "记录",
             Self::Updates => "更新",
             Self::Notify => "通知",
         }
@@ -617,8 +617,8 @@ pub fn project_hero(
         return HeroViewModel {
             tone: HeroTone::DisarmedOrPaused,
             pill_label: "等待守护服务".into(),
-            title: "尚未连接 Guardian 服务".into(),
-            subtitle: "正在尝试连接 \\\\.\\pipe\\ClaudeGuardV4，或使用 --demo 预览状态".into(),
+            title: "保护状态未知".into(),
+            subtitle: "正在连接守护服务，连接恢复前无法确认是否已阻断联网".into(),
             access_badge: "未连接".into(),
             pass_count: 0,
             fail_count: 0,
@@ -666,9 +666,9 @@ pub fn project_hero(
     let (tone, pill_label, title, subtitle) = if !connected {
         (
             HeroTone::DisarmedOrPaused,
-            "连接中断 · 安全闭锁".into(),
-            "守护服务未连接（安全闭锁中）".into(),
-            "命名管道不可用，无法验证出口合规；严格禁止假报通过或启动 AI 应用".into(),
+            "连接中断".into(),
+            "保护状态未知".into(),
+            "守护服务未连接，无法确认阻断状态，已暂停从本界面启动应用".into(),
         )
     } else if snap.lifecycle == Lifecycle::Unconfigured {
         (
@@ -680,12 +680,15 @@ pub fn project_hero(
     } else if snap.lifecycle == Lifecycle::Disarmed {
         (
             HeroTone::DisarmedOrPaused,
-            "已撤防".into(),
-            "保护已停止并解除隔离".into(),
+            "未开启保护".into(),
+            "未开启保护".into(),
             if snap.disarmed_reason.is_empty() {
-                "AI 应用可正常直连或按系统配置运行；点「重新布防」恢复出口守护".into()
+                "当前不会自动阻断受管软件联网，请点击「开启保护」".into()
             } else {
-                maybe_mask(&snap.disarmed_reason, privacy_mask)
+                format!(
+                    "当前不会自动阻断受管软件联网 · {}",
+                    maybe_mask(&snap.disarmed_reason, privacy_mask)
+                )
             },
         )
     } else if snap.is_tripped() {
@@ -698,7 +701,7 @@ pub fn project_hero(
         (
             HeroTone::Tripped,
             snap.protection.label().to_string(),
-            "已熔断并隔离受管 AI 应用".into(),
+            "已触发断网保护".into(),
             maybe_mask(reason, privacy_mask),
         )
     } else if is_paused {
@@ -758,17 +761,27 @@ pub fn project_hero(
             .unwrap_or_else(|| "全部目标合规".into());
         if snap.config.monitor_only {
             (
-                HeroTone::Healthy,
+                HeroTone::DisarmedOrPaused,
                 "仅监测模式".into(),
-                "出口安全合规".into(),
+                "仅监测，不会自动断网".into(),
                 format!("{primary_loc} · 仅监测不自动熔断"),
+            )
+        } else if !snap.self_check.daemon_elevated
+            || !snap.self_check.firewall_com_ready
+            || !snap.self_check.firewall_query_ok
+        {
+            (
+                HeroTone::DisarmedOrPaused,
+                "防护待检查".into(),
+                "出口通过，防护待检查".into(),
+                format!("{primary_loc} · 请到高级防护检查服务权限和防火墙"),
             )
         } else {
             (
                 HeroTone::Healthy,
                 "实时守护正常".into(),
-                "出口安全合规".into(),
-                format!("{primary_loc} · 应用防线与进程守护正常"),
+                "保护已开启".into(),
+                format!("{primary_loc} · 按当前规则监测并处理异常"),
             )
         }
     } else {
@@ -1806,8 +1819,14 @@ pub fn build_onboarding_config(
                 .as_ref()
                 .and_then(|p| p.ip.clone())
                 .ok_or_else(|| "未能探测到当前出口静态 IP，无法启用严格锁定".to_string())?;
-            let ip = crate::protocol::normalize_ip_or_cidr(&raw_ip)
-                .ok_or_else(|| format!("探测到的出口 IP 格式无效：「{raw_ip}」"))?;
+            if !probe.probe.as_ref().is_some_and(|p| p.reachable) {
+                return Err("当前出口探测未通过，请重新检测后再绑定固定 IP".into());
+            }
+            let ip = raw_ip
+                .trim()
+                .parse::<std::net::IpAddr>()
+                .map_err(|_| format!("探测到的出口 IP 格式无效：「{raw_ip}」"))?
+                .to_string();
             (PolicyPreset::StrictStaticIp, vec![ip], Vec::new())
         }
         OnboardingStrategy::CustomCidrOrRegions => {
@@ -1830,6 +1849,9 @@ pub fn build_onboarding_config(
     };
 
     cfg.preset = preset;
+    if preset == PolicyPreset::StrictStaticIp {
+        cfg.bettbox_auto_failover = false;
+    }
     cfg.targets = ensure_builtin_targets(cfg.targets, &ips, &regions);
     for target in &mut cfg.targets {
         if matches!(target.id.as_str(), "local" | "claude" | "codex") {
@@ -1882,6 +1904,34 @@ mod tests {
             "background refresh must not overwrite dirty user draft"
         );
         assert_eq!(drafts.proxy_port, "10808");
+    }
+
+    #[test]
+    fn protection_status_never_confuses_probe_success_with_active_blocking() {
+        let mut snap = build_demo_snapshot(DemoScenario::Pass);
+        snap.config.monitor_only = true;
+        let monitor = project_hero(Some(&snap), true, false, snap.checked_at.unwrap_or(0));
+        assert_eq!(monitor.tone, HeroTone::DisarmedOrPaused);
+        assert!(monitor.title.contains("不会自动断网"));
+
+        snap.config.monitor_only = false;
+        let disconnected = project_hero(Some(&snap), false, false, snap.checked_at.unwrap_or(0));
+        assert!(disconnected.title.contains("保护状态未知"));
+        assert!(!disconnected.title.contains("闭锁"));
+        assert!(!disconnected.can_launch);
+
+        snap.lifecycle = Lifecycle::Disarmed;
+        snap.disarmed_reason = "用户主动撤防".into();
+        let disarmed = project_hero(Some(&snap), true, false, snap.checked_at.unwrap_or(0));
+        assert!(disarmed.title.contains("未开启保护"));
+        assert!(disarmed.subtitle.contains("不会自动阻断"));
+        assert!(!disarmed.can_launch);
+
+        snap.lifecycle = Lifecycle::Armed;
+        snap.self_check.firewall_query_ok = false;
+        let degraded = project_hero(Some(&snap), true, false, snap.checked_at.unwrap_or(0));
+        assert_eq!(degraded.tone, HeroTone::DisarmedOrPaused);
+        assert!(degraded.title.contains("防护待检查"));
     }
 
     #[test]
@@ -1970,6 +2020,7 @@ mod tests {
         )
         .expect("strict static IP config");
         assert!(!strict_cfg.first_run);
+        assert!(!strict_cfg.bettbox_auto_failover);
         assert_eq!(strict_cfg.preset, PolicyPreset::StrictStaticIp);
         for id in ["local", "claude", "codex"] {
             let t = strict_cfg.target(id).expect("builtin target");

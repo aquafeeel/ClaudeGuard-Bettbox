@@ -3344,7 +3344,7 @@ impl AppController {
                             ctrl.show_onboarding = false;
                             ctrl.onboarding_dismissed = false;
                             ctrl.onboarding_error = None;
-                            ctrl.set_toast("首次配置已完成并开始布防", true, cx);
+                            ctrl.set_toast("规则已保存，请核对首页保护状态", true, cx);
                         } else {
                             ctrl.show_onboarding = true;
                             ctrl.onboarding_error =
@@ -3377,7 +3377,7 @@ impl AppController {
                             ctrl.show_onboarding = false;
                             ctrl.onboarding_dismissed = false;
                             ctrl.onboarding_error = None;
-                            ctrl.set_toast("首次配置已完成并开始布防", true, cx);
+                            ctrl.set_toast("规则已保存，请核对首页保护状态", true, cx);
                         }
                     }
                     Ok(PipeResponse::Error { message, .. }) => {
@@ -4847,8 +4847,8 @@ impl Render for ConsoleWindowView {
 fn policy_preset_display(preset: PolicyPreset) -> (&'static str, &'static str) {
     match preset {
         PolicyPreset::LooseAntiDirect => ("宽松防直连", "仅防直连，不限出口地区"),
-        PolicyPreset::StandardRegion => ("标准地区白名单", "匹配允许地区或静态 IP，越界即熔断"),
-        PolicyPreset::StrictStaticIp => ("严格锁定静态 IP", "仅放行已绑定的静态 IP 或网段"),
+        PolicyPreset::StandardRegion => ("允许指定地区", "允许同一地区更换出口 IP，适合高级设置"),
+        PolicyPreset::StrictStaticIp => ("固定 IP 保护", "按已配置的 IP 或网段限制出口"),
     }
 }
 
@@ -5164,7 +5164,7 @@ fn render_ceramic_header(
                             },
                         ))
                         .child(if advisory_count > 0 {
-                            format!("消息推送 ({advisory_count})")
+                            format!("待处理 ({advisory_count})")
                         } else {
                             "消息".to_string()
                         })
@@ -6012,7 +6012,7 @@ fn render_advisory_popover_overlay(
                                         .text_size(px(12.5))
                                         .font_weight(gpui::FontWeight::BOLD)
                                         .text_color(rgb(p.text_primary))
-                                        .child("智能消息推送器"),
+                                        .child("设置检查"),
                                 )
                                 .child(tone_tag(
                                     if advisories.is_empty() {
